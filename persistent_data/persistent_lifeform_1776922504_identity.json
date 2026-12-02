@@ -1,0 +1,54 @@
+{
+  "entity_id": "persistent_lifeform_1776922504",
+  "style_vector": [
+    0.5,
+    0.5,
+    0.5,
+    0.5,
+    0.5
+  ],
+  "preferences": {
+    "motion": 0.5,
+    "symmetry": 0.5,
+    "complexity": 0.5,
+    "brightness": 0.5,
+    "rhythm": 0.5,
+    "novelty": 0.5
+  },
+  "personality": {
+    "confidence": 0.5,
+    "curiosity": 0.5,
+    "intensity": 0.5,
+    "patience": 0.5,
+    "expressiveness": 0.5
+  },
+  "real_age": 0.0,
+  "session_age": 0,
+  "birth_time": 1776922504.2333577,
+  "last_save_time": 1776922504.2343717,
+  "total_sessions": 0,
+  "versions": [],
+  "major_milestones": [],
+  "style_lineage": [],
+  "accumulated_wisdom": {
+    "successful_patterns": [],
+    "failed_experiments": [],
+    "preferred_combinations": {},
+    "avoided_elements": []
+  },
+  "aging_factors": {
+    "experience_maturity": 0.0,
+    "style_rigidity": 0.0,
+    "wisdom_factor": 0.0,
+    "creative_fatigue": 0.0
+  },
+  "seasonal_phase": 0.0,
+  "seasonal_preferences": {},
+  "identity_stats": {
+    "total_saves": 1,
+    "total_loads": 0,
+    "evolution_events": 0,
+    "irreversible_changes": 0
+  },
+  "save_timestamp": 1776922504.2343757
+}
