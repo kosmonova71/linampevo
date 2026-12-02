@@ -13,19 +13,14 @@ import numpy as np
 from OpenGL import GL
 
 from evo_bio.pareto import Objectives
-from evo_gpu_pool import FboPool
 from evo_visualizer.constants import (
     AUDIO_CLAMP_MAX,
     AUDIO_CLAMP_MIN,
 )
+from evo_visualizer.gpu_pool import FboPool
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
-
-try:
-    import cairo
-except ImportError:
-    cairo = None
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +36,11 @@ _AUDIO_KEY_ALIASES: dict[str, str] = {
     "beat": "beat",
     "beat_phase": "beat_phase",
     "phase": "beat_phase",
+    "rms": "rms",
+    "peak": "peak",
+    "bass_att": "bass_att",
+    "mid_att": "mid_att",
+    "treb_att": "treb_att",
 }
 
 
@@ -324,6 +324,8 @@ class AudioState:
             "treb": 0.0,
             "beat": 0.0,
             "beat_phase": 0.0,
+            "rms": 0.0,
+            "peak": 0.0,
         }
         self.raw: Any | None = None
         self.sample_rate: float = 44100.0
@@ -492,10 +494,13 @@ class FitnessEvaluator:
         params = getattr(genome, "params", None)
         sym = int(params.get("symmetry", 0)) if isinstance(params, dict) else 0
         if sym > 1:
-            half = gray[:, : self.res // 2]
-            mirror_half = np.fliplr(half)
-            symmetry_score = 1.0 - np.abs(half - mirror_half).mean()
-            return symmetry_score
+            half_w = self.res // 2
+            left = gray[:, :half_w]
+            right = gray[:, self.res - half_w :]
+            if left.shape[1] == 0 or right.shape[1] == 0:
+                return 0.0
+            right = right[:, :half_w]
+            return 1.0 - np.abs(left - np.fliplr(right)).mean()
         return 0.0
 
     def _eval_audio_sync(
@@ -545,10 +550,12 @@ class FitnessEvaluator:
             return 0.0
 
     def _eval_temporal_stability(
-        self, gray: NDArray, previous_frames: list[bytes] | None
+        self, image_data: bytes, previous_frames: list[bytes] | None
     ) -> float:
+        # ``image_data`` must be the raw RGBA buffer: _compute_signature
+        # expects res*res*4 bytes, not the downsampled gray array.
         if not previous_frames or len(previous_frames) < 2:
-            sig = self._compute_signature(gray)
+            sig = self._compute_signature(image_data)
             if sig is None:
                 return 1.0
             if self._prev_frame_sig is None:
@@ -644,7 +651,7 @@ class FitnessEvaluator:
                     for dx in range(-4, 5, 2):
                         ny0, ny1 = y0 + dy, y1 + dy
                         nx0, nx1 = x0 + dx, x1 + dx
-                        if 0 <= ny0 and ny1 < h and 0 <= nx0 and nx1 < w:
+                        if ny0 >= 0 and ny1 < h and nx0 >= 0 and nx1 < w:
                             prev_block = prev_gray[ny0:ny1, nx0:nx1].mean()
                             diff = abs(curr_block - prev_block)
                             if diff < best_diff:
@@ -657,8 +664,7 @@ class FitnessEvaluator:
         mag_arr = np.array(magnitudes, dtype=np.float32)
         avg_mag = float(mag_arr.mean())
         diversity = float(np.std(mag_arr)) / max(avg_mag, 1e-6)
-        score = min(1.0, avg_mag * 0.4 + diversity * 0.3)
-        return score
+        return min(1.0, avg_mag * 0.4 + diversity * 0.3)
 
     def _eval_visual_rhythm(self, gray: NDArray) -> float:
         _h, _w = gray.shape
@@ -787,7 +793,7 @@ class FitnessEvaluator:
                     self._last_sig_hash = sig_hash
 
             species_div = self._eval_species_diversity(ecosystem)
-            temporal_stab = self._eval_temporal_stability(gray, previous_frames)
+            temporal_stab = self._eval_temporal_stability(image_data, previous_frames)
             cam_movement = self._eval_camera_movement(genome, gray)
             flow_coh = self._eval_flow_coherence(gray)
             depth_comp = self._eval_depth_complexity(rgb)
@@ -851,7 +857,7 @@ class FitnessEvaluator:
         if not isinstance(nodes, dict) or not nodes:
             return None
         try:
-            from evo_shader_graph import NODE_COST_METRICS, NODE_LIBRARY
+            from evo_visualizer.shader_graph import NODE_COST_METRICS, NODE_LIBRARY
         except ImportError:
             return None
 
@@ -859,16 +865,20 @@ class FitnessEvaluator:
         cats: dict[str, int] = {}
         audio_inputs = 0
         audio_uniform_nodes = 0
+        tpl_cache: dict[str, dict] = {}
         for node in nodes.values():
             ntype = str(getattr(node, "ntype", "?"))
             ntypes[ntype] = ntypes.get(ntype, 0) + 1
-            tpl = NODE_LIBRARY.get(ntype, {})
+            tpl = tpl_cache.get(ntype)
+            if tpl is None:
+                tpl = NODE_LIBRARY.get(ntype, {})
+                tpl_cache[ntype] = tpl
             cat = str(tpl.get("category", "other"))
             cats[cat] = cats.get(cat, 0) + 1
             if cat == "input" and ntype.startswith("input_audio"):
                 audio_inputs += 1
             for uniform in tpl.get("uniforms", {}):
-                if uniform in ("bass", "mid", "treble", "beat"):
+                if uniform in ("bass", "mid", "treble", "beat", "beat_phase", "energy"):
                     audio_uniform_nodes += 1
                     break
 
@@ -877,22 +887,30 @@ class FitnessEvaluator:
         def frac(*names: str) -> float:
             return sum(cats.get(c, 0) for c in names) / total
 
-        try:
-            metrics = genome.compute_shader_metrics()
-        except (AttributeError, TypeError, ValueError):
-            metrics = {"instructions": 0, "alu": 0, "texture_reads": 0, "branches": 0}
-            for ntype, count in ntypes.items():
-                cost = NODE_COST_METRICS.get(ntype, {})
-                for key in metrics:
-                    metrics[key] += int(cost.get(key, 0)) * count
+        # Shader-cost metrics derived from the node histogram built above.
+        # ``compute_shader_metrics`` / ``fps_contribution`` walk every node
+        # again, but both are just per-ntype cost-table sums — identical
+        # results for ~1/3 of the work, which matters because this scorer
+        # runs for every evolution candidate every frame.
+        metrics = {"instructions": 0, "alu": 0, "texture_reads": 0, "branches": 0}
+        fps_cost = 0.0
+        for ntype, count in ntypes.items():
+            cost = NODE_COST_METRICS.get(
+                ntype,
+                {
+                    "instructions": 4,
+                    "alu": 3,
+                    "texture_reads": 0,
+                    "branches": 0,
+                    "fps_cost": 1,
+                },
+            )
+            for key in metrics:
+                metrics[key] += int(cost.get(key, 0)) * count
+            fps_cost += float(cost.get("fps_cost", 1)) * count
         instructions = float(metrics.get("instructions", 0))
         branches = float(metrics.get("branches", 0))
         texture_reads = float(metrics.get("texture_reads", 0))
-
-        try:
-            fps_cost = float(genome.fps_contribution())
-        except (AttributeError, TypeError, ValueError):
-            fps_cost = instructions / 8.0
 
         # Aesthetic richness: colour, post-processing, fields, lighting and
         # feedback loops are what make the output look evolved rather than
@@ -928,19 +946,32 @@ class FitnessEvaluator:
         audio_sync = min(1.0, 0.30 * audio_inputs + 0.12 * audio_uniform_nodes)
 
         # Deterministic novelty: histogram distance to the most similar
-        # recently-seen phenotype signature.
-        sig = tuple(sorted(ntypes.items()))
+        # recently-seen phenotype signature. History entries are stored as
+        # count dicts so the pairwise Jaccard-ish comparison does not rebuild
+        # ``dict(sig)``/``dict(past)`` on every iteration.
+        sig_d = dict(ntypes)
         novelty = 0.0
         best_sim = 0.0
         for past in self._genome_sig_history:
-            keys = set(dict(sig)) | set(dict(past))
-            inter = sum(min(dict(sig).get(k, 0), dict(past).get(k, 0)) for k in keys)
-            union = sum(max(dict(sig).get(k, 0), dict(past).get(k, 0)) for k in keys)
+            inter = 0
+            union = 0
+            for k in sig_d.keys() | past.keys():
+                a = sig_d.get(k, 0)
+                b = past.get(k, 0)
+                if a < b:
+                    inter += a
+                    union += b
+                else:
+                    inter += b
+                    union += a
             sim = inter / max(union, 1)
-            best_sim = max(best_sim, sim)
+            if sim > best_sim:
+                best_sim = sim
+                if best_sim >= 1.0:
+                    break
         if self._genome_sig_history:
             novelty = min(1.0, max(0.0, 1.0 - best_sim))
-        self._genome_sig_history.append(sig)
+        self._genome_sig_history.append(sig_d)
 
         return Objectives(
             beauty=beauty,
@@ -1068,7 +1099,7 @@ class GeneFitnessTracker:
         worst = min(self._delta.values())
         span = max(self._delta.values()) - worst
         if span < 1e-6:
-            return {k: 1.0 for k in self._delta}
+            return dict.fromkeys(self._delta, 1.0)
         return {k: max(0.1, 1.0 + (v - worst) / span) for k, v in self._delta.items()}
 
     def pick_weak_gene(self, params: dict[str, Any]) -> str:

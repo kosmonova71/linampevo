@@ -17,10 +17,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 from OpenGL import GL
 
+try:
+    from scipy.ndimage import convolve as _scipy_convolve
+except ImportError:
+    _scipy_convolve = None
+
 from evo.modular_genome import ModularGenome
-from evo_advanced import AdvancedEcosystem
 from evo_bio.cultural_evolution import Culture
-from evo_multi_pass import RegionLayout
+from evo_visualizer.advanced import AdvancedEcosystem
 from evo_visualizer.bio import (
     OrganismBrain,
     Organs,
@@ -28,6 +32,8 @@ from evo_visualizer.bio import (
     Signal,
     SpeciesDef,
 )
+from evo_visualizer.heredity import Epigenome, transfer_genes
+from evo_visualizer.multi_pass import RegionLayout
 from evo_visualizer.population import COMPLEXITY_TIERS, _hsv_to_rgb
 
 if TYPE_CHECKING:
@@ -36,11 +42,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _pos_dist(a, b, use_z: bool = True) -> float:
+    """Distance between two position vectors, optionally including depth.
+
+    Positions are ``[x, y]`` or ``[x, y, z]`` lists.  When ``use_z`` is
+    false (or either side lacks a z component) this reduces to the
+    historical 2D distance so disabling ``enable_spatial_3d`` preserves
+    the exact previous behaviour.
+    """
+    d = (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+    if use_z and len(a) > 2 and len(b) > 2:
+        d += (a[2] - b[2]) ** 2
+    return math.sqrt(d)
+
+
 class ResourceField:
     """Invisible resource fields (spec 48) represented as textures (spec 60).
 
     Channels: bass, treble, harmony, motion. Deposited from audio at moving
     sources, diffused, decayed, and consumed by organisms.
+
+    The world is a genuine 3D volume: ``w * h * d`` voxels per channel,
+    indexed ``z * (w*h) + y * w + x``.  Flat index ``i`` maps to voxel
+    ``(z, y, x)`` via ``arr.reshape(d, h, w)``.  Public coordinates stay
+    normalised 0..1 on every axis; ``nz`` defaults to the mid-plane so
+    legacy 2D callers keep working.
 
     The four channels are stored as persistent ``np.ndarray`` buffers so the
     per-step diffusion does not rebuild Python lists from scratch.  All public
@@ -48,10 +74,15 @@ class ResourceField:
     storage stays coherent with the Python-level read/write helpers.
     """
 
-    def __init__(self, w: int, h: int):
+    def __init__(self, w: int, h: int, d: int = 16, volumetric: bool = True):
         self.w = max(4, int(w))
         self.h = max(4, int(h))
-        n = self.w * self.h
+        self.d = max(4, int(d))
+        # When ``volumetric`` is False the field collapses to a 2D projection:
+        # deposits broadcast across all depth slices and samples average over
+        # depth, preserving legacy planar-resource behaviour.
+        self.volumetric = bool(volumetric)
+        n = self.w * self.h * self.d
         # Persistent numpy storage -- avoids rebuilding Python lists every step.
         # The public ``bass``/``treb``/``harm``/``mot`` attributes are views over
         # the same buffers so legacy index-based callers stay coherent without
@@ -76,57 +107,108 @@ class ResourceField:
     def _arr(self, ch: str) -> np.ndarray:
         return getattr(self, "_" + ch)
 
-    def _idx(self, x: int, y: int) -> int:
-        x = max(0, min(self.w - 1, x))
-        y = max(0, min(self.h - 1, y))
-        return y * self.w + x
+    def _arr3(self, ch: str) -> np.ndarray:
+        """Channel buffer viewed as ``(d, h, w)`` for volumetric ops."""
+        return self._arr(ch).reshape(self.d, self.h, self.w)
 
-    def deposit(self, ch: str, nx: float, ny: float, amount: float) -> None:
+    def _vox(self, nx: float, ny: float, nz: float) -> tuple[float, float, float]:
+        """Normalised coords -> voxel coords."""
+        return (
+            nx * (self.w - 1),
+            ny * (self.h - 1),
+            nz * (self.d - 1),
+        )
+
+    def deposit(
+        self, ch: str, nx: float, ny: float, amount: float, *, nz: float = 0.5
+    ) -> None:
         # Reject non-finite inputs: a single NaN deposit would poison the whole
         # channel permanently (diffusion spreads it and subtraction then warns).
-        if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(amount)):
+        if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz) and math.isfinite(amount)):
             return
-        arr = self._arr(ch)
-        cx = nx * (self.w - 1)
-        cy = ny * (self.h - 1)
-        R = 4
-        sigma = 2.0
-        for dy in range(-R, R + 1):
-            for dx in range(-R, R + 1):
-                x = round(cx) + dx
-                y = round(cy) + dy
-                if 0 <= x < self.w and 0 <= y < self.h:
-                    d2 = dx * dx + dy * dy
-                    idx = y * self.w + x
-                    arr[idx] = min(
-                        1.5, float(arr[idx]) + amount * math.exp(-d2 / (2.0 * sigma * sigma))
-                    )
-        # Keep the legacy list view in sync.
-        getattr(self, ch)[...] = arr
+        cx, cy, cz = self._vox(nx, ny, nz)
+        w, h, d = self.w, self.h, self.d
+        if not self.volumetric:
+            # 2D mode: ignore depth entirely, deposit into every slice.
+            R = 4
+            sigma = 2.0
+            arr3 = self._arr3(ch)
+            rcx, rcy = round(cx), round(cy)
+            x0 = max(0, rcx - R)
+            x1 = min(w, rcx + R + 1)
+            y0 = max(0, rcy - R)
+            y1 = min(h, rcy + R + 1)
+            if x0 >= x1 or y0 >= y1:
+                return
+            yy, xx = np.ogrid[y0:y1, x0:x1]
+            d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            blob = amount * np.exp(-d2 / (2.0 * sigma * sigma))
+            sub = arr3[:, y0:y1, x0:x1]
+            np.minimum(1.5, sub + blob[None, :, :], out=sub)
+            return
+        R = 3
+        RZ = 2
+        sigma = 1.8
+        rcx, rcy, rcz = round(cx), round(cy), round(cz)
+        x0 = max(0, rcx - R)
+        x1 = min(w, rcx + R + 1)
+        y0 = max(0, rcy - R)
+        y1 = min(h, rcy + R + 1)
+        z0 = max(0, rcz - RZ)
+        z1 = min(d, rcz + RZ + 1)
+        if x0 >= x1 or y0 >= y1 or z0 >= z1:
+            return
+        zz, yy, xx = np.ogrid[z0:z1, y0:y1, x0:x1]
+        d2 = (xx - cx) ** 2 + (yy - cy) ** 2 + (zz - cz) ** 2
+        blob = amount * np.exp(-d2 / (2.0 * sigma * sigma))
+        sub = self._arr3(ch)[z0:z1, y0:y1, x0:x1]
+        np.minimum(1.5, sub + blob, out=sub)
 
-    def sample(self, ch: str, nx: float, ny: float) -> float:
+    def sample(self, ch: str, nx: float, ny: float, *, nz: float = 0.5) -> float:
         arr = self._arr(ch)
-        x = max(0, min(self.w - 1, int(nx * (self.w - 1))))
-        y = max(0, min(self.h - 1, int(ny * (self.h - 1))))
-        return float(arr[y * self.w + x])
+        cx, cy, cz = self._vox(nx, ny, nz)
+        x = max(0, min(self.w - 1, int(cx)))
+        y = max(0, min(self.h - 1, int(cy)))
+        if not self.volumetric:
+            # Depth-averaged sample keeps the column uniform in 2D mode.
+            col = arr.reshape(self.d, self.h * self.w)[:, y * self.w + x]
+            return float(col.mean())
+        z = max(0, min(self.d - 1, int(cz)))
+        return float(arr[(z * self.h + y) * self.w + x])
 
     def deplete(self, frac: float) -> None:
         f = max(0.0, min(1.0, frac))
         for arr in (self._bass, self._treb, self._harm, self._mot):
             arr *= 1.0 - f
-        for ch in ("bass", "treb", "harm", "mot"):
-            getattr(self, ch)[...] = getattr(self, "_" + ch)
 
-    def consume(self, nx: float, ny: float, frac: float = 0.25) -> dict[str, float]:
+    def consume(
+        self, nx: float, ny: float, frac: float = 0.25, *, nz: float = 0.5
+    ) -> dict[str, float]:
         out = {}
-        empty = {ch: 0.0 for ch in ("bass", "treb", "harm", "mot")}
-        if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(frac)):
+        empty = dict.fromkeys(("bass", "treb", "harm", "mot"), 0.0)
+        if not (math.isfinite(nx) and math.isfinite(ny) and math.isfinite(nz) and math.isfinite(frac)):
             return dict(empty)
+        cx, cy, cz = self._vox(nx, ny, nz)
+        x = max(0, min(self.w - 1, int(cx)))
+        y = max(0, min(self.h - 1, int(cy)))
+        z = max(0, min(self.d - 1, int(cz)))
         for ch in ("bass", "treb", "harm", "mot"):
             arr = self._arr(ch)
-            x = max(0, min(self.w - 1, int(nx * (self.w - 1))))
-            y = max(0, min(self.h - 1, int(ny * (self.h - 1))))
-            i = y * self.w + x
+            if not self.volumetric:
+                # 2D mode: deposits broadcast across every depth slice and
+                # samples depth-average, so consumption must deplete the
+                # whole column uniformly -- touching one slice would let
+                # resources replenish d times faster than they drain.
+                col = self._arr3(ch)[:, y, x]
+                val = float(col.mean())
+                if not math.isfinite(val):
+                    col[:] = 0.0
+                    val = 0.0
+                amt = val * frac
+                col *= 1.0 - frac
+                out[ch] = amt
+                continue
+            i = (z * self.h + y) * self.w + x
             val = float(arr[i])
             if not math.isfinite(val):
                 # Scrub any pre-existing corruption instead of propagating it.
@@ -134,14 +216,16 @@ class ResourceField:
                 arr[i] = 0.0
             amt = val * frac
             arr[i] = val - amt
-            getattr(self, ch)[i] = val - amt
             out[ch] = amt
         return out
 
-    def gradient(self, ch: str, nx: float, ny: float, eps: float = 0.02) -> tuple[float, float]:
-        gx = self.sample(ch, nx + eps, ny) - self.sample(ch, nx - eps, ny)
-        gy = self.sample(ch, nx, ny + eps) - self.sample(ch, nx, ny - eps)
-        return (gx, gy)
+    def gradient(
+        self, ch: str, nx: float, ny: float, eps: float = 0.02, *, nz: float = 0.5
+    ) -> tuple[float, float, float]:
+        gx = self.sample(ch, nx + eps, ny, nz=nz) - self.sample(ch, nx - eps, ny, nz=nz)
+        gy = self.sample(ch, nx, ny + eps, nz=nz) - self.sample(ch, nx, ny - eps, nz=nz)
+        gz = self.sample(ch, nx, ny, nz=nz + eps) - self.sample(ch, nx, ny, nz=nz - eps)
+        return (gx, gy, gz)
 
     def update(self, audio: dict[str, float], dt: float) -> None:
         self._t += dt
@@ -154,70 +238,64 @@ class ResourceField:
         tx = 0.5 + treb * 0.45 + 0.08 * math.cos(self._t * 0.21)
         hx = 0.5 + 0.12 * math.sin(self._t * 0.17 + mid)
         my = 0.5 + beat * 0.4
-        self.deposit("bass", bx, 0.5, bass * 0.9 * dt * 12.0)
-        self.deposit("treb", tx, 0.5, treb * 0.9 * dt * 12.0)
-        self.deposit("harm", hx, 0.5, mid * 0.7 * dt * 12.0)
-        self.deposit("mot", 0.5, my, beat * 0.8 * dt * 12.0)
+        # Each channel also occupies its own depth band so organisms foraging
+        # at different z find different resource mixes (true 3D field).
+        bz = 0.5 + 0.25 * math.sin(self._t * 0.13)
+        tz = 0.5 - 0.25 * math.sin(self._t * 0.11)
+        hz = 0.5 + 0.2 * math.sin(self._t * 0.07 + mid)
+        mz = 0.5 + beat * 0.3
+        self.deposit("bass", bx, 0.5, bass * 0.9 * dt * 12.0, nz=bz)
+        self.deposit("treb", tx, 0.5, treb * 0.9 * dt * 12.0, nz=tz)
+        self.deposit("harm", hx, 0.5, mid * 0.7 * dt * 12.0, nz=hz)
+        self.deposit("mot", 0.5, my, beat * 0.8 * dt * 12.0, nz=mz)
         self._diffuse_decay()
 
     def _diffuse_decay(self) -> None:
-        """Optimized diffusion using vectorized numpy operations.
+        """Optimized 3D diffusion using vectorized numpy operations.
 
-        Operates directly on the persistent ``np.ndarray`` buffers instead of
-        rebuilding Python lists every step.  The list views are refreshed at
-        the end so legacy index-based callers stay coherent.
+        Operates directly on the persistent ``np.ndarray`` buffers reshaped
+        to ``(d, h, w)``.  A 3x3x3 kernel gives each voxel 26 neighbours;
+        the centre weight of 13 keeps the centre share at ~1/3, matching
+        the diffusion strength of the old 2D kernel.  The flat list views
+        are refreshed at the end so legacy index-based callers stay coherent.
         """
         if np is None:
             return
 
+        centre_w = 13.0
         for ch in ("bass", "treb", "harm", "mot"):
             arr = self._arr(ch)
-            w, h = self.w, self.h
+            d, h, w = self.d, self.h, self.w
+            arr3 = arr.reshape(d, h, w)
 
-            # 3x3 diffusion kernel (center weight = 4, neighbours = 1).
-            kernel = np.ones((3, 3), dtype=np.float32)
-            kernel[1, 1] = 4.0
-
-            _has_scipy = False
-            _scipy_convolve = None
-            try:
-                from scipy.ndimage import convolve as _scipy_convolve
-
-                _has_scipy = True
-            except ImportError:
-                _has_scipy = False
-            if _has_scipy and _scipy_convolve is not None:
-                convolved = _scipy_convolve(arr.reshape((h, w)), kernel, mode="reflect")
-                neighbor_count = np.ones((h, w), dtype=np.float32) * 8.0
-                neighbor_count[0, :] -= 3
-                neighbor_count[-1, :] -= 3
-                neighbor_count[:, 0] -= 3
-                neighbor_count[:, -1] -= 3
-                neighbor_count[0, 0] += 1
-                neighbor_count[0, -1] += 1
-                neighbor_count[-1, 0] += 1
-                neighbor_count[-1, -1] += 1
-                result = (convolved / (neighbor_count + 4.0)) * 0.992
+            if _scipy_convolve is not None:
+                kernel = np.ones((3, 3, 3), dtype=np.float32)
+                kernel[1, 1, 1] = centre_w
+                convolved = _scipy_convolve(arr3, kernel, mode="reflect")
+                ones_kernel = np.ones((3, 3, 3), dtype=np.float32)
+                counts = _scipy_convolve(
+                    np.ones((d, h, w), dtype=np.float32), ones_kernel, mode="reflect"
+                )
+                neighbor_count = counts - 1.0
+                result = (convolved / (neighbor_count + centre_w)) * 0.992
             else:
-                arr_np = arr.reshape((h, w))
-                padded = np.pad(arr_np, 1, mode="reflect")
-                neighborhoods = []
-                for dy in (-1, 0, 1):
-                    for dx in (-1, 0, 1):
-                        shifted = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
-                        neighborhoods.append(shifted)
-                convolved = sum(neighborhoods)
-                convolved += arr_np * 3.0
-                neighbor_count = np.ones((h, w), dtype=np.float32) * 8.0
-                neighbor_count[0, :] -= 3
-                neighbor_count[-1, :] -= 3
-                neighbor_count[:, 0] -= 3
-                neighbor_count[:, -1] -= 3
-                neighbor_count[0, 0] += 1
-                neighbor_count[0, -1] += 1
-                neighbor_count[-1, 0] += 1
-                neighbor_count[-1, -1] += 1
-                result = (convolved / (neighbor_count + 4.0)) * 0.992
+                padded = np.pad(arr3, 1, mode="reflect")
+                acc = np.zeros_like(arr3)
+                cnt = np.zeros((d, h, w), dtype=np.float32)
+                for dz in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            shifted = padded[
+                                1 + dz : 1 + dz + d,
+                                1 + dy : 1 + dy + h,
+                                1 + dx : 1 + dx + w,
+                            ]
+                            if dz == 0 and dy == 0 and dx == 0:
+                                acc += shifted * centre_w
+                            else:
+                                acc += shifted
+                                cnt += 1.0
+                result = (acc / (cnt + centre_w)) * 0.992
 
             # Write back into the persistent numpy buffer in-place.  Any
             # non-finite value is scrubbed here so a single bad deposit cannot
@@ -226,17 +304,38 @@ class ResourceField:
                 result = np.nan_to_num(result, nan=0.0, posinf=1.5, neginf=0.0).astype(
                     result.dtype, copy=False
                 )
-            arr[:] = result.flatten()
+            arr[:] = result.reshape(-1)
             getattr(self, ch)[...] = arr
 
-    def rgba_array(self) -> list[float]:
-        out = []
-        for i in range(self.w * self.h):
-            out.append(min(1.0, float(self._bass[i])))
-            out.append(min(1.0, float(self._treb[i])))
-            out.append(min(1.0, float(self._harm[i])))
-            out.append(min(1.0, float(self._mot[i])))
-        return out
+    def rgba_array(self) -> np.ndarray:
+        """Depth-max projection of the volume for the 2D resource texture.
+
+        The renderer uploads a single RGBA texture; each texel shows the
+        strongest resource value found at any depth for that (x, y), so
+        the visualiser still reflects the whole volume.
+        """
+        planes = np.stack(
+            [self._arr3(ch).max(axis=0) for ch in ("bass", "treb", "harm", "mot")],
+            axis=-1,
+        )
+        np.minimum(planes, 1.0, out=planes)
+        return np.ascontiguousarray(planes, dtype=np.float32).reshape(-1)
+
+    def rgba_volume(self) -> np.ndarray | None:
+        """Full volumetric RGBA buffer for a ``GL_TEXTURE_3D`` upload.
+
+        Returns a contiguous ``float32`` array of shape ``(d, h, w, 4)`` in
+        C order, which matches the texel order ``glTexSubImage3D`` expects
+        (depth slices outermost, then rows, then columns, RGBA per voxel).
+        Channels keep the same order as :meth:`rgba_array`:
+        bass, treb, harm, mot.
+        """
+        if np is None:
+            return None
+        planes = [self._arr3(ch) for ch in ("bass", "treb", "harm", "mot")]
+        vol = np.stack(planes, axis=-1)
+        np.clip(vol, 0.0, 1.0, out=vol)
+        return np.ascontiguousarray(vol, dtype=np.float32)
 
 
 class Climate:
@@ -533,13 +632,23 @@ class SpatialOrganism:
         species: int,
         *,
         energy: float = 1.0,
-        pos: tuple[float, float] | None = None,
+        pos: tuple[float, ...] | None = None,
         generation: int = 0,
     ):
         self.genome = genome
         self.species = species
-        self.pos = list(pos) if pos else [random.random(), random.random()]
-        self.vel = [random.uniform(-0.05, 0.05), random.uniform(-0.05, 0.05)]
+        # pos/vel are 3-component vectors: [x, y, depth].  z starts
+        # spread through the volume; when enable_spatial_3d is off the
+        # depth axis is inert (no forces, ignored by distances).
+        if pos:
+            self.pos = [float(pos[0]), float(pos[1]), float(pos[2]) if len(pos) > 2 else random.random()]
+        else:
+            self.pos = [random.random(), random.random(), random.random()]
+        self.vel = [
+            random.uniform(-0.05, 0.05),
+            random.uniform(-0.05, 0.05),
+            0.0,
+        ]
         self.radius = random.uniform(0.06, 0.12)
         self.energy = energy
         self.age = 0.0
@@ -600,6 +709,31 @@ class SpatialOrganism:
         # independently of genetic mutation.
         self.culture: Culture = Culture()
 
+        # Heredity layer (evo_visualizer.heredity):
+        # - epigenome: heritable acquired trait marks (foraging preferences,
+        #   niche affinity, stress) that decay over a lifetime but pass to
+        #   offspring at reduced strength.
+        # - evolvability: per-organism mutation-rate multiplier, itself
+        #   inherited and mutable, so lineages can evolve their own
+        #   mutation rate.
+        self.epigenome = Epigenome()
+        self.evolvability = random.uniform(0.6, 1.4)
+
+        # 6D coordinate trait vector (evo_visualizer.coords6d):
+        # position (x,y,z) + visual (color,intensity,transparency).
+        # Initialised from current pos; visual dims start neutral and
+        # can be mutated / inherited like any other trait.
+        from evo_visualizer.coords6d import Coord6D
+
+        self.coord6d = Coord6D(
+            x=self.pos[0] if len(self.pos) > 0 else 0.5,
+            y=self.pos[1] if len(self.pos) > 1 else 0.5,
+            z=self.pos[2] if len(self.pos) > 2 else 0.5,
+            color=random.random(),
+            intensity=0.5 + 0.5 * self.energy,
+            transparency=0.8,
+        )
+
         # Spatial grouping (colonies / islands / veins).
         self._group_id = 0
         self._group_center = (self.pos[0], self.pos[1])
@@ -613,7 +747,13 @@ class SpatialOrganism:
 
     @property
     def fitness(self) -> float:
-        return self.objectives.scalar()
+        base = self.objectives.scalar()
+        # Epigenetic niche affinity: organisms that have survived in their
+        # current niche pass on a small fitness bonus for it.
+        ep = getattr(self, "epigenome", None)
+        if ep is not None:
+            base *= 1.0 + 0.15 * ep.boost(f"niche:{getattr(self, 'niche', '')}")
+        return base
 
     @fitness.setter
     def fitness(self, value: float) -> None:
@@ -640,7 +780,10 @@ class SpatialOrganism:
 
     def clone_child(self) -> SpatialOrganism:
         g = self.genome.clone()
-        g.mutate(strength=0.12)
+        # Evolvability (heredity layer): the parent's mutation-rate
+        # multiplier scales this child's mutation strength.
+        evolvability = getattr(self, "evolvability", 1.0)
+        g.mutate(strength=0.12 * evolvability)
         child = SpatialOrganism(
             g,
             self.species,
@@ -648,6 +791,7 @@ class SpatialOrganism:
             pos=(
                 self.pos[0] + random.uniform(-0.05, 0.05),
                 self.pos[1] + random.uniform(-0.05, 0.05),
+                self.pos[2] + random.uniform(-0.05, 0.05),
             ),
             generation=self.generation + 1,
         )
@@ -666,6 +810,13 @@ class SpatialOrganism:
         child.material.mutate(strength=0.1)
         child.tick_rate = self.tick_rate * random.uniform(0.8, 1.25)
         child.tick_rate = max(1.0, min(100.0, child.tick_rate))
+        # Heredity: epigenetic marks pass on decayed; evolvability is
+        # inherited with mutation so mutation rates themselves evolve.
+        child.epigenome = getattr(self, "epigenome", Epigenome()).inherit_child()
+        child.evolvability = max(
+            0.3,
+            min(2.5, evolvability * random.uniform(0.85, 1.18)),
+        )
         child.emotional_state = random.choice(
             [
                 SpatialOrganism.EMOTION_HUNGRY,
@@ -684,15 +835,107 @@ class SpatialOrganism:
             child._parent_maps = parent_maps
         return child
 
+    def mate_with(self, other: SpatialOrganism) -> SpatialOrganism | None:
+        """Sexual reproduction: crossover the genome and blend heredity.
+
+        Unlike :meth:`clone_child` (asexual), the child draws traits from
+        two parents: the genome via crossover, epigenetic marks via
+        averaging, and body plans from the fitter parent. Returns ``None``
+        when crossover is unsupported or the pairing is invalid.
+        """
+        if other is self or not self.alive or not other.alive:
+            return None
+        if not hasattr(self.genome, "crossover"):
+            return None
+        try:
+            g = self.genome.crossover(other.genome)
+            g.mutate(
+                strength=0.05 * max(getattr(self, "evolvability", 1.0), getattr(other, "evolvability", 1.0))
+            )
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+        mid = (
+            (self.pos[0] + other.pos[0]) * 0.5,
+            (self.pos[1] + other.pos[1]) * 0.5,
+            (self.pos[2] + other.pos[2]) * 0.5,
+        )
+        child = SpatialOrganism(
+            g,
+            self.species,
+            energy=min(1.2, (self.energy + other.energy) * 0.25),
+            pos=mid,
+            generation=max(self.generation, other.generation) + 1,
+        )
+
+        # Body plans come from the fitter parent (more energy invested).
+        fitter = self if self.energy >= other.energy else other
+        child.senses = fitter.senses.clone()
+        child.senses.mutate(0.15)
+        child.organs = fitter.organs.clone()
+        child.organs.mutate(0.15)
+        child.brain = fitter.brain.clone()
+        child.brain.mutate(0.2)
+        child.complexity_level = max(self.complexity_level, other.complexity_level)
+        child.soft_body = copy.deepcopy(fitter.soft_body)
+        child.soft_body.mutate(strength=0.08)
+        child.skeleton = copy.deepcopy(fitter.skeleton)
+        child.skeleton.mutate(strength=0.1)
+        child.material = copy.deepcopy(fitter.material)
+        child.material.mutate(strength=0.1)
+        child.tick_rate = max(
+            1.0,
+            min(100.0, (self.tick_rate + other.tick_rate) * 0.5 * random.uniform(0.85, 1.18)),
+        )
+        child.preferred = random.choice((self.preferred, other.preferred))
+        child.emotional_state = random.choice(
+            [
+                SpatialOrganism.EMOTION_HUNGRY,
+                SpatialOrganism.EMOTION_FEAR,
+                SpatialOrganism.EMOTION_AGGRESSIVE,
+                SpatialOrganism.EMOTION_CURIOUS,
+                SpatialOrganism.EMOTION_SLEEPING,
+                SpatialOrganism.EMOTION_MATING,
+            ]
+        )
+
+        # Heredity: epigenomes blend; evolvability averages with jitter.
+        child.epigenome = Epigenome.merge(
+            getattr(self, "epigenome", Epigenome()),
+            getattr(other, "epigenome", Epigenome()),
+        )
+        child.evolvability = max(
+            0.3,
+            min(
+                2.5,
+                (getattr(self, "evolvability", 1.0) + getattr(other, "evolvability", 1.0))
+                * 0.5
+                * random.uniform(0.9, 1.1),
+            ),
+        )
+        parent_maps = getattr(fitter, "_own_maps", None)
+        if parent_maps is not None:
+            child._parent_maps = parent_maps
+        return child
+
     def perceive(
         self, audio: dict[str, float], field: ResourceField, signals: list[Signal], neighbours: int
     ) -> list[float]:
         s = self.senses
+        # Epigenetic foraging preference: marks for a resource channel
+        # amplify how strongly the organism perceives it.
+        ep = getattr(self, "epigenome", None)
+
+        def _boosted(raw: float, channel: str) -> float:
+            if ep is None:
+                return raw
+            return raw * (1.0 + 0.5 * ep.boost(f"res_{channel}"))
+
         vals = {
-            "bass": float(audio.get("bass", 0.0)) * s.bass_sensitivity,
-            "treb": float(audio.get("treb", 0.0)) * s.treble_sensitivity,
-            "harm": float(audio.get("mid", 0.0)) * s.harmony_sensitivity,
-            "mot": float(audio.get("beat", 0.0)) * s.motion_sensitivity,
+            "bass": _boosted(float(audio.get("bass", 0.0)), "bass") * s.bass_sensitivity,
+            "treb": _boosted(float(audio.get("treb", 0.0)), "treb") * s.treble_sensitivity,
+            "harm": _boosted(float(audio.get("mid", 0.0)), "harm") * s.harmony_sensitivity,
+            "mot": _boosted(float(audio.get("beat", 0.0)), "mot") * s.motion_sensitivity,
         }
         return [
             vals["bass"],
@@ -747,6 +990,16 @@ class SpatialOrganism:
         self.age += effective_dt
         self.signal_cooldown = max(0.0, self.signal_cooldown - effective_dt)
 
+        # Heredity layer: epigenetic marks decay each tick; niche affinity
+        # and stress are acquired from the organism's current experience.
+        if getattr(eco.config, "enable_epigenetics", True):
+            ep = getattr(self, "epigenome", None)
+            if ep is not None:
+                ep.decay(effective_dt)
+                ep.acquire(f"niche:{getattr(self, 'niche', '')}", effective_dt * 0.02)
+                if self.energy < 0.5 or self.infected or self.organs_damage > 0.3:
+                    ep.acquire("stress", effective_dt * 0.05)
+
         # Spec 14 (Adaptive LOD): skip expensive subsystems for far organisms.
         if self._lod_tier <= 0:
             recall = 0.0
@@ -755,7 +1008,7 @@ class SpatialOrganism:
             repro_a = 0.0
             mutate_a = 0.0
             shader_a = 0.0
-            intake = self._consume(eco.field, effective_dt)
+            intake = self._consume(eco.field, effective_dt, eco)
             self.energy = max(0.0, self.energy - 0.005 * effective_dt)
             self.objectives.beauty = (
                 self.objectives.beauty * 0.95 + (max(0.0, self.energy / 3.0)) * 0.05
@@ -769,7 +1022,7 @@ class SpatialOrganism:
         self.soft_body.step(effective_dt, audio)
 
         # Memory recall (feature 25)
-        recall = self.memory.recall(self.pos[0], self.pos[1])
+        recall = self.memory.recall(self.pos[0], self.pos[1], self.pos[2])
 
         n_in = len(neighbours)
         inputs = self.perceive(audio, eco.field, eco.signals, n_in)
@@ -785,7 +1038,7 @@ class SpatialOrganism:
         mutate_a += emotion_bias.get("mutate", 0.0)
 
         self._move(effective_dt, eco, audio, neighbours, move_a, recall)
-        intake = self._consume(eco.field, effective_dt)
+        intake = self._consume(eco.field, effective_dt, eco)
         self._deposit(eco.field, effective_dt)
         self._pay_costs(effective_dt, eco)
         self._act(effective_dt, eco, audio, grow_a, repro_a, mutate_a, shader_a, intake)
@@ -805,9 +1058,9 @@ class SpatialOrganism:
 
             # Record memory from intake (feature 25)
             if intake > 0.03:
-                self.memory.record(self.pos[0], self.pos[1], intake)
+                self.memory.record(self.pos[0], self.pos[1], self.pos[2], intake)
             elif intake < 0.005 and self.energy < 0.8:
-                self.memory.record(self.pos[0], self.pos[1], -0.1)
+                self.memory.record(self.pos[0], self.pos[1], self.pos[2], -0.1)
 
             # rolling fitness
             inst = (
@@ -845,18 +1098,24 @@ class SpatialOrganism:
         and would otherwise crash the spatial pass with 'cannot convert float
         NaN to integer' when a territory rectangle is cast to int.
         """
-        if not math.isfinite(self.pos[0]) or not math.isfinite(self.pos[1]):
+        while len(self.pos) < 3:
+            self.pos.append(0.5)
+        while len(self.vel) < 3:
+            self.vel.append(0.0)
+        if not all(math.isfinite(c) for c in self.pos[:3]):
             self.pos[0] = random.uniform(0.05, 0.95)
             self.pos[1] = random.uniform(0.05, 0.95)
+            self.pos[2] = random.random()
             self.vel[0] = 0.0
             self.vel[1] = 0.0
+            self.vel[2] = 0.0
         else:
             self.pos[0] = max(0.02, min(0.98, self.pos[0]))
             self.pos[1] = max(0.02, min(0.98, self.pos[1]))
-        if not math.isfinite(self.vel[0]):
-            self.vel[0] = 0.0
-        if not math.isfinite(self.vel[1]):
-            self.vel[1] = 0.0
+            self.pos[2] = max(0.02, min(0.98, self.pos[2]))
+        for i in range(3):
+            if not math.isfinite(self.vel[i]):
+                self.vel[i] = 0.0
         if not math.isfinite(self.radius) or self.radius <= 0.0:
             self.radius = 0.08
         else:
@@ -933,58 +1192,96 @@ class SpatialOrganism:
         else:
             self.emotional_state = self.EMOTION_SLEEPING
 
-    def _move(self, dt, eco, audio, neighbours, move_a, recall=(0.0, 0.0)) -> None:
-        ax, ay = recall
+    def _move(
+        self, dt, eco, audio, neighbours, move_a, recall=(0.0, 0.0, 0.0)
+    ) -> None:
+        ax, ay, az = recall
         mv = self.organs.movement if eco.config.enable_organs else 0.5
         rng = self.senses.hearing_range if eco.config.enable_senses else 0.35
+        use_z = bool(getattr(eco.config, "enable_spatial_3d", True))
 
-        # Flocking (spec 51): alignment, cohesion, separation.
+        # Flocking (spec 51): alignment, cohesion, separation — in 3D when
+        # the spatial world has depth, so neighbours above/below count.
         if eco.config.enable_flocking and neighbours:
-            avx = avy = 0.0
-            cx = cy = 0.0
-            sx = sy = 0.0
+            avx = avy = avz = 0.0
+            cx = cy = cz = 0.0
+            sx = sy = sz = 0.0
             for o in neighbours:
                 avx += o.vel[0]
                 avy += o.vel[1]
+                avz += o.vel[2] if len(o.vel) > 2 else 0.0
                 cx += o.pos[0]
                 cy += o.pos[1]
-                d = math.hypot(o.pos[0] - self.pos[0], o.pos[1] - self.pos[1]) or 1e-3
+                cz += o.pos[2] if len(o.pos) > 2 else 0.5
+                d = _pos_dist(o.pos, self.pos, use_z) or 1e-3
                 if d < rng * 0.5:
                     sx += (self.pos[0] - o.pos[0]) / d
                     sy += (self.pos[1] - o.pos[1]) / d
+                    if use_z and len(o.pos) > 2 and len(self.pos) > 2:
+                        sz += (self.pos[2] - o.pos[2]) / d
             n = len(neighbours)
             ax += (avx / n) * 0.4 + sx * 0.6
             ay += (avy / n) * 0.4 + sy * 0.6
+            az += (avz / n) * 0.4 + sz * 0.6
             ax += (cx / n - self.pos[0]) * 0.3
             ay += (cy / n - self.pos[1]) * 0.3
+            if use_z:
+                az += (cz / n - self.pos[2]) * 0.3
 
         # Migration (spec 58): climb the preferred resource gradient.
         if eco.config.enable_migration:
-            gx, gy = eco.field.gradient(self.preferred, self.pos[0], self.pos[1])
-            ax += gx * 0.8 * (self.senses.motion_sensitivity if eco.config.enable_senses else 1.0)
+            gx, gy, gz = eco.field.gradient(
+                self.preferred,
+                self.pos[0],
+                self.pos[1],
+                nz=self.pos[2] if len(self.pos) > 2 else 0.5,
+            )
+            sens_scale = (
+                self.senses.motion_sensitivity if eco.config.enable_senses else 1.0
+            )
+            ax += gx * 0.8 * sens_scale
             ay += gy * 0.8
+            if use_z:
+                az += gz * 0.8 * sens_scale
             # Lateral music current.
             ax += (float(audio.get("treb", 0.0)) - float(audio.get("bass", 0.0))) * 0.05
+            # Vertical music current: mids push organisms through the
+            # depth axis while bass/treble anchor them to their layer.
+            if use_z:
+                az += (
+                    float(audio.get("mid", 0.0))
+                    - 0.5 * (float(audio.get("bass", 0.0)) + float(audio.get("treb", 0.0)))
+                ) * 0.05
 
         # Signal reactions (spec 50).
         if eco.config.enable_signals:
             for sig in eco.signals:
-                d = math.hypot(sig.x - self.pos[0], sig.y - self.pos[1])
+                sig_pos = (sig.x, sig.y, getattr(sig, "z", 0.5))
+                d = _pos_dist(sig_pos, self.pos, use_z)
                 if d > rng:
                     continue
                 w = 1.0 - d / rng
                 if sig.stype == "danger":
-                    ax += (self.pos[0] - sig.x) * w * 1.2
-                    ay += (self.pos[1] - sig.y) * w * 1.2
-                elif sig.stype in ("food", "music", "light"):
-                    ax += (sig.x - self.pos[0]) * w * 0.8
-                    ay += (sig.y - self.pos[1]) * w * 0.8
-                elif sig.stype == "noise":
-                    ax += (self.pos[0] - sig.x) * w * 1.0
-                    ay += (self.pos[1] - sig.y) * w * 1.0
-                elif sig.stype == "mate" and sig.species == self.species:
-                    ax += (sig.x - self.pos[0]) * w * 1.0
-                    ay += (sig.y - self.pos[1]) * w * 1.0
+                    sgn = -1.0
+                elif sig.stype in ("food", "music", "light", "mate"):
+                    sgn = 1.0 if sig.stype != "mate" or sig.species == self.species else 0.0
+                else:  # noise
+                    sgn = -1.0
+                if sgn == 0.0:
+                    continue
+                if sig.stype == "danger":
+                    k = w * 1.2
+                elif sig.stype == "mate":
+                    k = w * 1.0
+                elif sgn > 0:
+                    k = w * 0.8
+                else:
+                    k = w * 1.0
+                ax += (self.pos[0] - sig.x) * k if sgn < 0 else (sig.x - self.pos[0]) * k
+                ay += (self.pos[1] - sig.y) * k if sgn < 0 else (sig.y - self.pos[1]) * k
+                if use_z and len(self.pos) > 2:
+                    sz = getattr(sig, "z", 0.5)
+                    az += (self.pos[2] - sz) * k if sgn < 0 else (sz - self.pos[2]) * k
 
         # Spec 31: steer by the organism's own evolving maps -- climb its food
         # map, flee its danger map. These are the same maps rendered into its
@@ -1002,16 +1299,28 @@ class SpatialOrganism:
             except Exception:
                 logger.debug("Suppressed exception in cleanup")
 
+        # Weak stochastic depth wander keeps the z axis alive between
+        # social forces; disabled with the rest of 3D movement.
+        if use_z:
+            az += (random.random() - 0.5) * 0.08
+        else:
+            az = 0.0
+
         self.vel[0] = (self.vel[0] + ax * dt * 0.6) * 0.96
         self.vel[1] = (self.vel[1] + ay * dt * 0.6) * 0.96
-        sp = math.hypot(self.vel[0], self.vel[1])
+        self.vel[2] = (self.vel[2] + az * dt * 0.6) * 0.96
+        sp = math.sqrt(self.vel[0] ** 2 + self.vel[1] ** 2 + self.vel[2] ** 2)
         maxsp = 0.15 * (0.4 + mv)
         if sp > maxsp:
             self.vel[0] *= maxsp / sp
             self.vel[1] *= maxsp / sp
-        self.pos[0] += self.vel[0] * dt * (0.5 + 0.5 * abs(move_a))
-        self.pos[1] += self.vel[1] * dt * (0.5 + 0.5 * abs(move_a))
-        # Bounce off world edges.
+            self.vel[2] *= maxsp / sp
+        move_scale = dt * (0.5 + 0.5 * abs(move_a))
+        self.pos[0] += self.vel[0] * move_scale
+        self.pos[1] += self.vel[1] * move_scale
+        if use_z:
+            self.pos[2] += self.vel[2] * move_scale
+        # Bounce off world edges (all three axes in 3D worlds).
         if self.pos[0] < 0.02:
             self.pos[0] = 0.02
             self.vel[0] = abs(self.vel[0])
@@ -1024,15 +1333,38 @@ class SpatialOrganism:
         if self.pos[1] > 0.98:
             self.pos[1] = 0.98
             self.vel[1] = -abs(self.vel[1])
+        if use_z:
+            if self.pos[2] < 0.02:
+                self.pos[2] = 0.02
+                self.vel[2] = abs(self.vel[2])
+            if self.pos[2] > 0.98:
+                self.pos[2] = 0.98
+                self.vel[2] = -abs(self.vel[2])
 
-    def _consume(self, field: ResourceField, dt: float) -> float:
+    def _consume(self, field: ResourceField, dt: float, eco: SpatialEcosystem | None = None) -> float:
         sens = self.senses
         nx, ny = self.pos[0], self.pos[1]
+        nz = self.pos[2] if len(self.pos) > 2 else 0.5
         if not math.isfinite(nx) or not math.isfinite(ny):
             nx = random.uniform(0.05, 0.95)
             ny = random.uniform(0.05, 0.95)
             self.pos[0], self.pos[1] = nx, ny
-        eaten = field.consume(nx, ny, 0.2)
+        if not math.isfinite(nz):
+            nz = 0.5
+            if len(self.pos) > 2:
+                self.pos[2] = nz
+        eaten = field.consume(nx, ny, 0.2, nz=nz)
+        ep = getattr(self, "epigenome", None)
+        epigenetics_on = ep is not None and eco is not None and getattr(
+            eco.config, "enable_epigenetics", True
+        )
+        if epigenetics_on:
+            # Epigenetic foraging: learned channel preferences amplify intake
+            # and are reinforced by whatever was actually eaten.
+            for ch in ("bass", "treb", "harm", "mot"):
+                boost = 1.0 + 0.4 * ep.boost(f"res_{ch}")
+                eaten[ch] *= boost
+                ep.acquire(f"res_{ch}", eaten[ch] * 4.0)
         gain = (
             eaten["bass"] * sens.bass_sensitivity
             + eaten["treb"] * sens.treble_sensitivity
@@ -1047,7 +1379,13 @@ class SpatialOrganism:
         if self.energy <= 1.2:
             return
         amt = min(0.8, (self.energy - 1.2) * 0.15 * dt)
-        field.deposit("bass", self.pos[0], self.pos[1], amt)
+        field.deposit(
+            "bass",
+            self.pos[0],
+            self.pos[1],
+            amt,
+            nz=self.pos[2] if len(self.pos) > 2 else 0.5,
+        )
         self.energy -= amt
 
     def _visual_cost(self, eco) -> float:
@@ -1086,27 +1424,35 @@ class SpatialOrganism:
         can_mutate_genome = not self.innovation_protected
 
         # Mutation (spec 57 via brain, plus time-based drift).
+        # Evolvability (heredity): each organism's own mutation-rate
+        # multiplier scales every mutation it performs; stress epigenetics
+        # temporarily raise it.
+        ep = getattr(self, "epigenome", None)
+        mut_scale = getattr(self, "evolvability", 1.0)
+        if ep is not None:
+            mut_scale *= 1.0 + 0.5 * ep.boost("stress")
+        mut_scale = max(0.2, min(3.0, mut_scale))
         if (
             eco.config.enable_brain
             and shader_a > 0.4
             and random.random() < 0.05
             and can_mutate_genome
         ):
-            self.genome.mutate(strength=0.1)
+            self.genome.mutate(strength=0.1 * mut_scale)
         elif random.random() < 0.02 and can_mutate_genome:
-            self.genome.mutate(strength=0.08)
+            self.genome.mutate(strength=0.08 * mut_scale)
 
         # Soft body mutation (feature 20)
         if random.random() < 0.01:
-            self.soft_body.mutate(strength=0.08)
+            self.soft_body.mutate(strength=0.08 * mut_scale)
 
         # Skeleton mutation (feature 27)
         if random.random() < 0.008:
-            self.skeleton.mutate(strength=0.1)
+            self.skeleton.mutate(strength=0.1 * mut_scale)
 
         # Material mutation (feature 28)
         if random.random() < 0.012:
-            self.material.mutate(strength=0.1)
+            self.material.mutate(strength=0.1 * mut_scale)
 
         # Spec 56/57 (Symbiosis): attempt to attach parasite or form mutualism.
         if self.symbiont is None and self.host is None and random.random() < 0.005:
@@ -1147,7 +1493,12 @@ class SpatialOrganism:
             and o.alive
             and o.symbiont is None
             and o.host is None
-            and math.hypot(o.pos[0] - self.pos[0], o.pos[1] - self.pos[1]) < 0.12
+            and _pos_dist(
+                o.pos,
+                self.pos,
+                bool(getattr(eco.config, "enable_spatial_3d", True)),
+            )
+            < 0.12
         ]
         if not candidates:
             return
@@ -1186,7 +1537,17 @@ class SpatialOrganism:
         elif float(audio.get("bass", 0.0)) > 0.6 and float(audio.get("treb", 0.0)) > 0.6:
             stype = "noise"
         if stype:
-            eco.signals.append(Signal(self.pos[0], self.pos[1], stype, self.species, 1.0, 2.5))
+            eco.signals.append(
+                Signal(
+                    self.pos[0],
+                    self.pos[1],
+                    stype,
+                    self.species,
+                    1.0,
+                    2.5,
+                    z=self.pos[2] if len(self.pos) > 2 else 0.5,
+                )
+            )
             self.signal_cooldown = 3.0
 
 
@@ -1198,7 +1559,12 @@ class SpatialEcosystem:
         self.max_energy = 3.0
         self.t = 0.0
         self.step_count = 0
-        self.field = ResourceField(config.spatial_world_w, config.spatial_world_h)
+        self.field = ResourceField(
+            config.spatial_world_w,
+            config.spatial_world_h,
+            getattr(config, "spatial_world_d", 16),
+            volumetric=bool(getattr(config, "enable_spatial_3d", True)),
+        )
         self.climate = Climate()
         self.signals: list[Signal] = []
         self.archive = ExtinctionArchive()
@@ -1277,11 +1643,12 @@ class SpatialEcosystem:
 
     def _neighbours(self, org: SpatialOrganism) -> list[SpatialOrganism]:
         rng = getattr(org.senses, "hearing_range", 0.35)
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
         out = []
         for o in self.organisms:
             if o is org or not o.alive:
                 continue
-            if math.hypot(o.pos[0] - org.pos[0], o.pos[1] - org.pos[1]) < rng:
+            if _pos_dist(o.pos, org.pos, use_z) < rng:
                 out.append(o)
         return out
 
@@ -1325,7 +1692,13 @@ class SpatialEcosystem:
         if self.config.enable_predator_prey:
             self._predation()
         if self.config.enable_infection:
-            self._infection()
+            self._infection(dt)
+
+        # Heredity layer: sexual reproduction and horizontal gene transfer.
+        if getattr(self.config, "enable_sexual_reproduction", True):
+            self._sexual_reproduction(dt)
+        if getattr(self.config, "enable_hgt", True):
+            self._horizontal_transfer()
 
         # Integrate births.
         if self._spawned_this_step:
@@ -1371,21 +1744,31 @@ class SpatialEcosystem:
             modify_rate=modify_rate,
             teach_rate=teach_rate,
         )
-        # Cross-species cultural transmission via signals.
+        # Cross-species cultural transmission via signals. The signal was
+        # emitted at the broadcaster's position *when it fired*; organisms
+        # keep moving afterwards, so an exact position match almost never
+        # finds the source. Resolve to the nearest living organism inside
+        # the broadcast radius instead.
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
         for sig in self.signals:
             if sig.strength < 0.5:
                 continue
+            sig_pos = (sig.x, sig.y, getattr(sig, "z", 0.5))
             src_org = None
+            src_dist = sig.range
             for o in self.organisms:
-                if o.alive and o.pos[0] == sig.x and o.pos[1] == sig.y:
+                if not o.alive:
+                    continue
+                d = _pos_dist(o.pos, sig_pos, use_z)
+                if d < src_dist:
+                    src_dist = d
                     src_org = o
-                    break
             if src_org is None:
                 continue
             for tgt in self.organisms:
                 if tgt is src_org or not tgt.alive:
                     continue
-                dist = math.hypot(tgt.pos[0] - sig.x, tgt.pos[1] - sig.y)
+                dist = _pos_dist(tgt.pos, sig_pos, use_z)
                 if dist > sig.range * 2:
                     continue
                 mech = random.choices(
@@ -1459,6 +1842,7 @@ class SpatialEcosystem:
                     org.niche_migration_cooldown = random.uniform(2.0, 8.0)
 
     def _predation(self) -> None:
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
         for pred in self.organisms:
             if not pred.alive or pred.innovation_protected:
                 continue
@@ -1474,7 +1858,7 @@ class SpatialEcosystem:
                     continue
                 if prey.species not in diet.diet:
                     continue
-                d = math.hypot(prey.pos[0] - pred.pos[0], prey.pos[1] - pred.pos[1])
+                d = _pos_dist(prey.pos, pred.pos, use_z)
                 if d < pred.radius + prey.radius + 0.02 and pred.energy < 2.2:
                     eat = min(0.06, prey.energy * 0.25)
                     pred.energy = min(self.max_energy, pred.energy + eat * 0.8)
@@ -1486,29 +1870,144 @@ class SpatialEcosystem:
                             prey.symbiont.symbiosis_type = "none"
                             prey.symbiont = None
 
-    def _infection(self) -> None:
+    def _infection(self, dt: float) -> None:
+        # Per-frame probabilities are expressed at the 60 fps baseline and
+        # scaled by dt so infection dynamics stay correct at any frame rate.
+        frame = dt * 60.0
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
+        # The pairwise proximity scan below can only spread infection from
+        # already-infected organisms; skip it entirely during disease-free
+        # stretches (the common case) and only pay O(n^2) during outbreaks.
+        infected = [o for o in self.organisms if o.alive and o.infected]
         for org in self.organisms:
             if not org.alive:
                 continue
             if hasattr(org, "genome") and hasattr(org.genome, "FLOAT_GENES"):
                 continue
             if org.infected:
-                org.infection_timer -= 0.016
-                org.energy -= 0.003
-                if random.random() < 0.03:
-                    org.genome.mutate(strength=0.04)
+                org.infection_timer -= dt
+                org.energy -= 0.003 * frame
+                if random.random() < min(1.0, 0.03 * frame):
+                    org.genome.mutate(
+                        strength=0.04 * getattr(org, "evolvability", 1.0)
+                    )
                 if org.infection_timer <= 0.0:
                     org.infected = False
                     org.infection_strength = 0.0
                 continue
-            for other in self.organisms:
-                if not other.alive or other is org or not other.infected:
+            for other in infected:
+                if other is org or not other.infected:
                     continue
-                d = math.hypot(org.pos[0] - other.pos[0], org.pos[1] - other.pos[1])
-                if d < org.radius + other.radius + 0.04 and random.random() < 0.02:
+                d = _pos_dist(org.pos, other.pos, use_z)
+                if d < org.radius + other.radius + 0.04 and random.random() < min(
+                    1.0, 0.02 * frame
+                ):
                     org.infected = True
+                    infected.append(org)
                     org.infection_timer = random.uniform(3.0, 12.0)
                     org.infection_strength = other.infection_strength
+            # Spontaneous spillover: every organism starts healthy and only
+            # proximity to an infected organism spreads the pathogen, so
+            # without a reservoir the epidemic could never ignite. Humidity
+            # raises the spillover rate, making wet climate stretches produce
+            # outbreaks that then propagate through the population.
+            if not org.infected:
+                humidity = getattr(getattr(self, "climate", None), "humidity", 0.5)
+                if random.random() < min(
+                    1.0, 0.0015 * frame * (0.5 + max(0.0, min(1.0, humidity)))
+                ):
+                    org.infected = True
+                    infected.append(org)
+                    org.infection_timer = random.uniform(3.0, 12.0)
+                    org.infection_strength = random.uniform(0.3, 0.7)
+
+    def _sexual_reproduction(self, dt: float) -> None:
+        """Sexual reproduction between nearby organisms (heredity layer).
+
+        Organisms in the mating emotional state attempt to mate whenever a
+        suitable partner is close; others mate at a low background rate.
+        Both parents pay an energy cost and the child is spawned through
+        the normal birth queue.
+        """
+        rate = getattr(self.config, "sexual_reproduction_rate", 0.02)
+        if rate <= 0.0:
+            return
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
+        alive = [o for o in self.organisms if o.alive]
+        if len(alive) < 2:
+            return
+        for org in alive:
+            if not org.alive or org.energy < 1.4:
+                continue
+            if (
+                org.emotional_state != SpatialOrganism.EMOTION_MATING
+                and random.random() > rate * dt * 60.0
+            ):
+                continue
+            mate = None
+            # Mate-search radius scales with the initiator's evolved hearing:
+            # organisms that invest in sensory range find partners farther
+            # away, coupling sensory evolution to reproductive success.
+            hearing = getattr(getattr(org, "senses", None), "hearing_range", 0.35)
+            best_d = 0.08 + 0.3 * max(0.0, min(1.0, hearing))
+            for other in alive:
+                if other is org or not other.alive or other.energy < 1.2:
+                    continue
+                if other.symbiont is org or other.host is org:
+                    continue
+                d = _pos_dist(other.pos, org.pos, use_z)
+                if d < best_d:
+                    best_d = d
+                    mate = other
+            if mate is None:
+                continue
+            child = org.mate_with(mate)
+            if child is None:
+                continue
+            org.energy -= 0.3
+            mate.energy -= 0.3
+            self.spawn_child(child)
+
+    def _horizontal_transfer(self) -> None:
+        """Horizontal gene transfer between organisms (heredity layer).
+
+        Symbiotic partners and close neighbours of *different* species can
+        swap individual genes, producing hybrids that same-lineage crossover
+        cannot reach. Transfers are recorded in the recipient genome's
+        mutation history as ``hgt:<n>``.
+        """
+        rate = getattr(self.config, "hgt_rate", 0.01)
+        if rate <= 0.0:
+            return
+        pairs: list[tuple[SpatialOrganism, SpatialOrganism]] = []
+        for org in self.organisms:
+            if not org.alive:
+                continue
+            partner = org.symbiont or org.host
+            if partner is not None and partner.alive and partner.species != org.species:
+                pairs.append((org, partner))
+        # Close-proximity contacts between different species can also
+        # exchange genes (rarer than symbiotic transfer).
+        use_z = bool(getattr(self.config, "enable_spatial_3d", True))
+        alive = [o for o in self.organisms if o.alive]
+        for i, a in enumerate(alive):
+            for b in alive[i + 1 :]:
+                if a.species == b.species:
+                    continue
+                d = _pos_dist(a.pos, b.pos, use_z)
+                if d < a.radius + b.radius + 0.03:
+                    pairs.append((a, b))
+                    pairs.append((b, a))
+        for donor, recipient in pairs:
+            if random.random() >= rate:
+                continue
+            moved = transfer_genes(
+                donor.genome, recipient.genome, count=random.randint(1, 4)
+            )
+            if moved:
+                ep = getattr(recipient, "epigenome", None)
+                if ep is not None:
+                    ep.acquire("hgt", 0.1)
 
     def _extinction_check(self) -> None:
         present = {o.species for o in self.organisms if o.alive}
@@ -1558,7 +2057,22 @@ class SpatialEcosystem:
         if len(self.species) >= 8:
             return
         sid = self._new_species(diet=self._random_diet(len(self.species) + 1, 0))
-        org = SpatialOrganism(ModularGenome(), sid, energy=random.uniform(1.0, 1.4))
+        # Bud from a living resident's genome with heavy mutation rather than
+        # seeding a blank random genome: speciation then produces daughter
+        # lineages of existing species instead of unrelated immigrants, which
+        # keeps gene pools connected and lets niches specialise gradually.
+        alive = [o for o in self.organisms if o.alive]
+        g = None
+        if alive:
+            parent = random.choice(alive)
+            try:
+                g = parent.genome.clone()
+                g.mutate(strength=0.3)
+            except (AttributeError, TypeError, ValueError):
+                g = None
+        if g is None:
+            g = ModularGenome()
+        org = SpatialOrganism(g, sid, energy=random.uniform(1.0, 1.4))
         org.culture = self.culture
         self.organisms.append(org)
 
@@ -1576,10 +2090,21 @@ class SpatialEcosystem:
                         sp.diet.add(tgt)
 
     def _update_species_stats(self) -> None:
+        # Single pass: accumulate complexity sums per species instead of
+        # rebuilding a member list for every species (O(species) scans).
+        sums: dict[Any, list[float]] = {}
+        for o in self.organisms:
+            if o.alive:
+                entry = sums.get(o.species)
+                if entry is None:
+                    sums[o.species] = [float(o.complexity_level), 1.0]
+                else:
+                    entry[0] += o.complexity_level
+                    entry[1] += 1.0
         for sid, sp in self.species.items():
-            members = [o for o in self.organisms if o.alive and o.species == sid]
-            if members:
-                sp.avg_complexity = sum(o.complexity_level for o in members) / len(members)
+            entry = sums.get(sid)
+            if entry is not None:
+                sp.avg_complexity = entry[0] / entry[1]
 
     def alive_organisms(self) -> list[SpatialOrganism]:
         return [o for o in self.organisms if o.alive]
@@ -1807,8 +2332,8 @@ void main() {
         life = energy
         damage = 1.0 - energy
 
-        recall = org.memory.recall(org.pos[0], org.pos[1])
-        memory = min(1.0, math.hypot(recall[0], recall[1]) * 0.4)
+        recall = org.memory.recall(org.pos[0], org.pos[1], org.pos[2] if len(org.pos) > 2 else 0.5)
+        memory = min(1.0, math.sqrt(recall[0] ** 2 + recall[1] ** 2 + recall[2] ** 2) * 0.4)
 
         history = 0.03
 
@@ -1951,15 +2476,26 @@ class EnvironmentalEvent:
         fade = 1.0 - t
         power = self.intensity * fade
         if self.etype == EnvironmentalEvent.FLOOD:
+            use_z = bool(getattr(eco.config, "enable_spatial_3d", True))
             for org in eco.organisms:
                 if org.alive:
                     org.energy -= 0.03 * power * eco.climate.temperature
                     org.vel[0] += random.uniform(-0.02, 0.02) * power
                     org.vel[1] += random.uniform(-0.01, 0.01) * power
+                    if use_z and len(org.vel) > 2:
+                        org.vel[2] += random.uniform(-0.02, 0.02) * power
         elif self.etype == EnvironmentalEvent.FIRE:
+            use_z = bool(getattr(eco.config, "enable_spatial_3d", True))
             for org in eco.organisms:
                 if org.alive:
-                    dist = math.hypot(org.pos[0] - 0.5, org.pos[1] - 0.5)
+                    if use_z and len(org.pos) > 2:
+                        dist = math.sqrt(
+                            (org.pos[0] - 0.5) ** 2
+                            + (org.pos[1] - 0.5) ** 2
+                            + (org.pos[2] - 0.5) ** 2
+                        )
+                    else:
+                        dist = math.hypot(org.pos[0] - 0.5, org.pos[1] - 0.5)
                     heat = max(0.0, 1.0 - dist * 1.5) * power
                     org.energy -= 0.05 * heat
         elif self.etype == EnvironmentalEvent.COLD:
@@ -1968,10 +2504,13 @@ class EnvironmentalEvent:
                 if org.alive:
                     org.energy -= 0.015 * power
         elif self.etype == EnvironmentalEvent.STORM:
+            use_z = bool(getattr(eco.config, "enable_spatial_3d", True))
             for org in eco.organisms:
                 if org.alive:
                     org.vel[0] += random.uniform(-0.05, 0.05) * power
                     org.vel[1] += random.uniform(-0.05, 0.05) * power
+                    if use_z and len(org.vel) > 2:
+                        org.vel[2] += random.uniform(-0.05, 0.05) * power
         elif self.etype == EnvironmentalEvent.DARKNESS:
             eco.climate.light_level = max(0.0, eco.climate.light_level - 0.03 * power)
         elif self.etype == EnvironmentalEvent.SOLAR_FLARE:
@@ -1999,11 +2538,11 @@ class AreaMemory:
 
     def __init__(self, capacity: int = 16):
         self.capacity = max(4, int(capacity))
-        self.good: list[tuple[float, float, float]] = []
-        self.bad: list[tuple[float, float, float]] = []
+        self.good: list[tuple[float, float, float, float]] = []
+        self.bad: list[tuple[float, float, float, float]] = []
 
-    def record(self, x: float, y: float, reward: float) -> None:
-        entry = (x, y, max(0.0, reward))
+    def record(self, x: float, y: float, z: float, reward: float) -> None:
+        entry = (x, y, z, max(0.0, reward))
         if reward > 0.0:
             self.good.append(entry)
             if len(self.good) > self.capacity:
@@ -2013,24 +2552,26 @@ class AreaMemory:
             if len(self.bad) > self.capacity:
                 self.bad = self.bad[-self.capacity :]
 
-    def recall(self, x: float, y: float) -> tuple[float, float]:
-        gx = gy = 0.0
-        for gx2, gy2, w in self.good:
-            d = math.hypot(gx2 - x, gy2 - y)
+    def recall(self, x: float, y: float, z: float = 0.5) -> tuple[float, float, float]:
+        gx = gy = gz = 0.0
+        for gx2, gy2, gz2, w in self.good:
+            d = math.sqrt((gx2 - x) ** 2 + (gy2 - y) ** 2 + (gz2 - z) ** 2)
             if d < 1e-3:
                 continue
             influence = w / (d * 8.0)
             gx += (gx2 - x) * influence
             gy += (gy2 - y) * influence
-        bx = by = 0.0
-        for bx2, by2, w in self.bad:
-            d = math.hypot(bx2 - x, by2 - y)
+            gz += (gz2 - z) * influence
+        bx = by = bz = 0.0
+        for bx2, by2, bz2, w in self.bad:
+            d = math.sqrt((bx2 - x) ** 2 + (by2 - y) ** 2 + (bz2 - z) ** 2)
             if d < 1e-3:
                 continue
             influence = w / (d * 8.0)
             bx += (x - bx2) * influence
             by += (y - by2) * influence
-        return (gx + bx, gy + by)
+            bz += (z - bz2) * influence
+        return (gx + bx, gy + by, gz + bz)
 
 
 # ===========================================================================
@@ -2261,6 +2802,8 @@ class FossilRecord:
             "timestamp": time.time(),
         }
         self.extinct_species.append(entry)
+        if len(self.extinct_species) > 5000:
+            self.extinct_species = self.extinct_species[-2500:]
         self._save()
 
     def record_branch(self, parent: str, child: str, innovation: str) -> None:
@@ -2271,6 +2814,8 @@ class FossilRecord:
             "timestamp": time.time(),
         }
         self.evolutionary_branches.append(entry)
+        if len(self.evolutionary_branches) > 5000:
+            self.evolutionary_branches = self.evolutionary_branches[-2500:]
         self._save()
 
     def record_environment(self, event: str, intensity: float) -> None:
@@ -2298,6 +2843,8 @@ class FossilRecord:
                     "timestamp": time.time(),
                 }
             )
+            if len(self.major_innovations) > 1000:
+                self.major_innovations = self.major_innovations[-500:]
 
     def lineage_summary(self) -> str:
         return (
@@ -2318,7 +2865,11 @@ class FossilRecord:
 
     def _save(self) -> None:
         try:
-            self.path.write_text(json.dumps(self.to_dict(), indent=2, default=str))
+            # Write-then-rename so a crash mid-write can't corrupt the
+            # fossil record (same pattern as ShaderDiskCache).
+            tmp = self.path.parent / (self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.to_dict(), indent=2, default=str))
+            tmp.replace(self.path)
         except (OSError, TypeError) as e:
             logger.debug("Failed to save extinction archive: %s", e)
 

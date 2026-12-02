@@ -19,10 +19,10 @@ from evo_visualizer.config import MultiResTier
 from evo_visualizer.constants import QUAD_VERTEX_COUNT
 
 if TYPE_CHECKING:
-    from evo_renderer import EvoRenderer
+    from evo_visualizer.renderer import EvoRenderer
 
 from evo_bio.pareto import Objectives
-from evo_gpu_fitness import (
+from evo_visualizer.gpu_fitness import (
     OUT_BEAUTY,
     OUT_COVERAGE,
     OUT_ENERGY,
@@ -94,6 +94,8 @@ class MultiResolutionEvolution:
                 genome_factory=lambda _gt=_genome_type: _gt(),
                 elite_fraction=getattr(cfg, "elite_fraction", 0.15),
                 tournament_size=getattr(cfg, "tournament_size", 4),
+                immigration_rate=getattr(cfg, "immigration_rate", 0.02),
+                speciation_mate_rate=getattr(cfg, "speciation_mate_rate", 0.5),
             )
             for i, org in enumerate(pop.organisms):
                 if i == 0:
@@ -202,10 +204,42 @@ class MultiResolutionEvolution:
         with self._lock:
             n_mut = max(1, int(2 * tier.mutation_mult))
             candidates = []
+            genome_type = type(self.renderer.genome)
+            # Exploration-tier genomes mutate hardest and accept immigrants
+            # most often; refinement tiers stay closer to their parents.
+            exploratory = tier.mutation_mult >= 1.5
+            immigrant_p = 0.06 if exploratory else 0.01
             for _ in range(n_mut):
-                parent = random.choice(organisms)
-                cand = parent.clone()
-                cand.mutate(strength=0.03 * tier.mutation_mult)
+                parent = self._pick_parent(organisms)
+                cand = None
+                if (
+                    random.random() < 0.25
+                    and len(organisms) >= 2
+                    and hasattr(parent, "crossover")
+                ):
+                    other = self._pick_parent(organisms)
+                    if other is not parent:
+                        try:
+                            cand = parent.crossover(other)
+                        except (AttributeError, TypeError, ValueError, RuntimeError):
+                            cand = None
+                if cand is None:
+                    try:
+                        cand = parent.clone()
+                    except Exception:
+                        cand = genome_type()
+                immigrant = random.random() < immigrant_p
+                if immigrant:
+                    try:
+                        cand = genome_type()
+                    except Exception:
+                        immigrant = False
+                try:
+                    cand.mutate(
+                        strength=0.03 * tier.mutation_mult, large=immigrant
+                    )
+                except TypeError:
+                    cand.mutate(strength=0.03 * tier.mutation_mult)
                 candidates.append(cand)
 
             scored: list[tuple[float, Any]] = []
@@ -244,7 +278,8 @@ class MultiResolutionEvolution:
                     else 0.0
                 ),
             )
-            for candidate, weakest in zip(scored[:keep], ranked):
+            pairs = min(keep, len(scored), len(ranked))
+            for candidate, weakest in zip(scored[:pairs], ranked[:pairs], strict=True):
                 candidate_genome = candidate[1]
                 candidate_obj = getattr(candidate_genome, "objectives", None)
                 if candidate_obj is None or not isinstance(candidate_obj, Objectives):
@@ -263,6 +298,33 @@ class MultiResolutionEvolution:
             for org in organisms:
                 if hasattr(org, "compute_entropy"):
                     org.compute_entropy()
+
+    @staticmethod
+    def _org_scalar(org: Any) -> float:
+        """Best available scalar fitness for a tier organism."""
+        obj = getattr(org, "objectives", None)
+        if obj is not None:
+            try:
+                return float(obj.scalar())
+            except (AttributeError, TypeError, ValueError):
+                pass
+        try:
+            return float(getattr(org, "fitness", 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _pick_parent(self, organisms: list) -> Any:
+        """Tournament-select a parent biased toward higher fitness.
+
+        Uniform ``random.choice`` gave every organism — including the worst —
+        equal reproductive access, so tier populations drifted instead of
+        converging. A tournament of 3 keeps selection pressure mild while
+        still giving weak organisms occasional representation.
+        """
+        if not organisms:
+            return self.renderer.genome
+        pool = random.sample(organisms, min(3, len(organisms)))
+        return max(pool, key=self._org_scalar)
 
     def _render_async(
         self,

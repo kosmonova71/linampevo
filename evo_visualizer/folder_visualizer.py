@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 from OpenGL import GL
 
+from evo_visualizer._assets import asset_dir
 from evo_visualizer.constants import QUAD_VERTEX_COUNT
 from evo_visualizer.effects import (
     _AUDIO_PARAM_RE,
@@ -427,7 +428,7 @@ class FolderVisualizer:
             return None
         directory = getattr(self.config, "effects_texture_dir", None)
         if directory is None:
-            directory = Path(__file__).resolve().parent.parent / "textures"
+            directory = asset_dir("textures")
         directory = Path(directory)
         if not directory.is_dir():
             return None
@@ -543,7 +544,7 @@ class FolderVisualizer:
         self._xfading = True
         self._xfade_t = 0.0
         spec.last_used = time.time()
-        self.log.info(
+        self.log.debug(
             "Folder visualizer: evolving '%s' -> '%s'",
             self._out_spec.name if self._out_spec else "-",
             spec.name,
@@ -1016,9 +1017,7 @@ class FolderVisualizer:
         try:
             if utype == "float":
                 GL.glUniform1f(loc, float(value))
-            elif utype == "int":
-                GL.glUniform1i(loc, int(value))
-            elif utype == "bool":
+            elif utype == "int" or utype == "bool":
                 GL.glUniform1i(loc, int(value))
             elif utype == "vec2":
                 GL.glUniform2f(loc, float(value[0]), float(value[1]))

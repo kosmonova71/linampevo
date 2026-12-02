@@ -247,3 +247,8 @@ class Signal:
     species: int
     strength: float
     ttl: float
+    # Broadcast radius in normalized world units; used by cultural
+    # transmission to decide which organisms can receive the signal.
+    range: float = 0.25
+    # Depth coordinate (0..1) when the spatial world is 3D; 0.5 = mid-plane.
+    z: float = 0.5

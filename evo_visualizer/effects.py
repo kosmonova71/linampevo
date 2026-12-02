@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 
 from OpenGL import GL
 
+from evo_visualizer._assets import asset_dir
 from evo_visualizer.constants import QUAD_VERTEX_COUNT
 
 try:  # Folder texture loading is optional: Pillow + numpy.
@@ -175,12 +176,11 @@ def _patch_fragcoord(src: str) -> str:
     res_name = res.group(1)
     uv_name = uv.group(1)
     patched = _FRAGCOORD_DECL_RE.sub("", src, count=1)
-    patched = _MAIN_RE.sub(
+    return _MAIN_RE.sub(
         rf"\g<1>\n    vec2 fragCoord = {uv_name} * {res_name}.xy;",
         patched,
         count=1,
     )
-    return patched
 
 
 def _sampler_role(name: str) -> str:
@@ -234,6 +234,7 @@ class EffectSpec:
     sampler_roles: dict[str, str] = field(default_factory=dict)  # name -> role
     broken: bool = False
     last_used: float = -1e9
+    use_count: int = 0
 
     @property
     def has_secondary_input(self) -> bool:
@@ -484,7 +485,7 @@ class _FolderTexturePool:
         }
 
     def release(self) -> None:
-        for _path, (tex, _w, _h) in self._cache.items():
+        for tex, _w, _h in self._cache.values():
             if tex:
                 try:
                     GL.glDeleteTextures(1, [int(tex)])
@@ -640,7 +641,7 @@ class EffectManager:
             return None
         directory = getattr(self.config, "effects_texture_dir", None)
         if directory is None:
-            directory = Path(__file__).resolve().parents[1] / "textures"
+            directory = asset_dir("textures")
         directory = Path(directory)
         if not directory.is_dir():
             self.log.info("Effects textures: directory %s not found", directory)
@@ -739,7 +740,8 @@ class EffectManager:
         self._xfading = True
         self._xfade_t = 0.0
         spec.last_used = time.time()
-        self.log.info(
+        spec.use_count += 1
+        self.log.debug(
             "Effects: evolving '%s' -> '%s'",
             self._out_spec.name if self._out_spec else "-",
             spec.name,
@@ -1328,9 +1330,7 @@ class EffectManager:
         try:
             if utype == "float":
                 GL.glUniform1f(loc, float(value))
-            elif utype == "int":
-                GL.glUniform1i(loc, int(value))
-            elif utype == "bool":
+            elif utype == "int" or utype == "bool":
                 GL.glUniform1i(loc, int(value))
             elif utype == "vec2":
                 GL.glUniform2f(loc, float(value[0]), float(value[1]))
@@ -1388,14 +1388,22 @@ class EffectManager:
             # Penalise very recent repeats so the pool actually rotates.
             if age < interval * 0.5:
                 novelty *= 0.2
-            score = self.rng.random() * 0.6 + novelty * 0.4
+            # Frequency penalty: once every shader is "old" the novelty term
+            # ties and selection degenerates to random + affinity, which made
+            # a handful of regex-friendly names dominate forever.
+            freq_penalty = min(spec.use_count, 40) * 0.015
+            score = self.rng.random() * 0.6 + novelty * 0.4 - freq_penalty
             name = spec.name.lower()
+            affinity = 0.0
             if self._last_bass > 0.55 and _BASS_AFFINITY_RE.search(name):
-                score += 0.15
+                affinity += 0.15
             if self._last_treb > 0.55 and _TREB_AFFINITY_RE.search(name):
-                score += 0.15
+                affinity += 0.15
             if self._last_mid > 0.55 and _MID_AFFINITY_RE.search(name):
-                score += 0.10
+                affinity += 0.10
+            # Cap stacked affinity so audio-reactivity nudges the choice
+            # instead of guaranteeing the same winners every round.
+            score += min(affinity, 0.20)
             if score > best_score:
                 best_score = score
                 best = spec

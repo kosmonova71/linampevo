@@ -6,7 +6,7 @@ Milestone 1:
   - Single organism that can mutate live.
   - Visual genome parameters -> generated GLSL fragment shader.
   - Render via OpenGL feedback ping-pong FBO.
-This file intentionally avoids MilkDrop preset loading, transitions, VM,
+This file intentionally avoids preset loading, transitions, VM,
 expression parsings.
 GTK dependency: Gtk.GLArea.
 Features:
@@ -73,6 +73,7 @@ from evo_visualizer.constants import (  # noqa: E402
     QUAD_VERTEX_COUNT,
     TWO_PI,
 )
+from evo_visualizer.coords6d import DIM_NAMES, NDIM, Coord6D  # noqa: E402
 
 # Spatial ecosystem
 from evo_visualizer.ecosystem import (  # noqa: E402
@@ -132,17 +133,20 @@ from evo_visualizer.renderer_support import (  # noqa: E402
     MutationHeatmap,
     _HeatRow,
 )
+from evo_visualizer.scene3d import Scene3DRenderer  # noqa: E402
 
 __all__ = [
     "AUDIO_CLAMP_MAX",
     "AUDIO_CLAMP_MIN",
     "AUDIO_KEYS",
+    "DIM_NAMES",
     "FBM_SCALE_NEG_Y",
     "FBM_SCALE_X",
     "FBM_SCALE_Y",
     "FULLSCREEN_QUAD_VERTICES",
     "GLSL_FLOAT_PRECISION",
     "MAX_MUTATION_HISTORY",
+    "NDIM",
     "NOISE_FREQ_X",
     "NOISE_FREQ_Y",
     "NOISE_OFFSET",
@@ -157,6 +161,7 @@ __all__ = [
     "AudioState",
     "BodyPart",
     "Climate",
+    "Coord6D",
     "DynamicMaterial",
     "EffectLibrary",
     "EffectManager",
@@ -183,6 +188,7 @@ __all__ = [
     "Population",
     "ProceduralSkeleton",
     "ResourceField",
+    "Scene3DRenderer",
     "Senses",
     "Signal",
     "SkeletonNode",

@@ -13,6 +13,7 @@ from typing import Any
 # Canonical constants live in evo_visualizer.constants; re-export here for
 # backward compatibility so existing `from evo_visualizer.config import X`
 # imports keep working.  New code should import from constants directly.
+from evo_visualizer._assets import asset_dir
 from evo_visualizer.constants import (  # noqa: F401  (re-export)
     AUDIO_CLAMP_MAX,
     AUDIO_CLAMP_MIN,
@@ -63,18 +64,15 @@ _PROFILE_SPECS: dict[str, dict[str, Any]] = {
         "on": {
             "enable_visual_fitness": True,
             "enable_lineage": True,
-            "enable_feedback_operators": True,
             "enable_steady_state_evolution": True,
             "enable_cultural_evolution": True,
             "enable_multi_resolution_evolution": False,
             "enable_spatial_ecosystem": False,
             "enable_multi_species": False,
             "enable_gpu_compute": False,
-            "enable_gpu_fitness_kernels": False,
             "enable_dynamic_shader_graph": False,
             "enable_emergent_camera": False,
             "enable_gene_regulatory_network": False,
-            "enable_continuous_world": False,
             "enable_region_rendering": False,
             "enable_organism_maps": False,
             "enable_niches": False,
@@ -99,15 +97,16 @@ _PROFILE_SPECS: dict[str, dict[str, Any]] = {
             "enable_energy_economy": True,
             "enable_niches": True,
             "enable_organism_maps": True,
+            "enable_epigenetics": True,
+            "enable_sexual_reproduction": True,
+            "enable_hgt": True,
         },
         "off": {
             "enable_multi_resolution_evolution": False,
             "enable_gpu_compute": False,
-            "enable_gpu_fitness_kernels": False,
             "enable_dynamic_shader_graph": False,
             "enable_emergent_camera": False,
             "enable_gene_regulatory_network": False,
-            "enable_continuous_world": False,
             "enable_region_rendering": False,
         },
     },
@@ -116,7 +115,6 @@ _PROFILE_SPECS: dict[str, dict[str, Any]] = {
         "on": {
             "enable_multi_species": True,
             "enable_gpu_compute": True,
-            "enable_gpu_fitness_kernels": True,
             "enable_async_shader_compile": True,
             "enable_multi_resolution_evolution": True,
             "enable_dynamic_shader_graph": True,
@@ -133,6 +131,63 @@ _PROFILE_SPECS: dict[str, dict[str, Any]] = {
         "on": {},
         "off": {},
     },
+}
+
+
+# ---------------------------------------------------------------------------
+# Field sections.
+#
+# EvoConfig's ~240 fields are already grouped by the comment banners in the
+# class body.  ``_SECTION_ANCHORS`` names the FIRST field of each section (in
+# definition order); :meth:`EvoConfig.field_sections` expands that into a
+# complete field -> section map using ``__dataclass_fields__`` ordering, so
+# new fields automatically land in the section they were added under and the
+# map can never drift out of sync with the dataclass.
+# ---------------------------------------------------------------------------
+_SECTION_ANCHORS: list[tuple[str, str]] = [
+    ("core", "feedback_alpha"),
+    ("entropy", "entropy_high"),
+    ("gpu_memory", "shader_cache_max_size"),
+    ("effects", "enable_effects"),
+    ("effect_textures", "enable_effect_textures"),
+    ("folder_visualizer", "enable_folder_visualizer"),
+    ("spatial", "enable_spatial_ecosystem"),
+    ("cultural", "enable_cultural_evolution"),
+    ("world_textures", "world_texture_size"),
+    ("advanced_evolution", "enable_gene_regulatory_network"),
+    ("organism_maps", "enable_organism_maps"),
+    ("features", "enable_multi_species"),
+    ("scene3d", "enable_3d_scene"),
+    ("adaptive_lod", "enable_adaptive_lod"),
+    ("region_rendering", "enable_region_rendering"),
+    ("niches", "niche_layout"),
+    ("steady_state", "enable_steady_state_evolution"),
+    ("multi_resolution", "enable_multi_resolution_evolution"),
+    ("async_compile", "enable_async_shader_compile"),
+    ("adaptive_complexity", "enable_adaptive_complexity"),
+]
+
+SECTION_LABELS: dict[str, str] = {
+    "core": "Core",
+    "entropy": "Genome Entropy",
+    "gpu_memory": "GPU Memory",
+    "effects": "Post Effects",
+    "effect_textures": "Effect Textures",
+    "folder_visualizer": "Folder Visualizer",
+    "spatial": "Spatial Ecosystem",
+    "cultural": "Cultural Evolution",
+    "world_textures": "World Textures",
+    "advanced_evolution": "Advanced Evolution",
+    "organism_maps": "Organism Maps",
+    "features": "Feature Systems",
+    "scene3d": "3D Scene",
+    "adaptive_lod": "Adaptive LOD",
+    "region_rendering": "Region Rendering",
+    "niches": "Niches",
+    "steady_state": "Steady-State Evolution",
+    "multi_resolution": "Multi-Resolution",
+    "async_compile": "Async Shader Compile",
+    "adaptive_complexity": "Adaptive Complexity",
 }
 
 
@@ -167,16 +222,13 @@ class EvoConfig:
         mutation_strength_min: Minimum mutation strength bound
         mutation_strength_max: Maximum mutation strength bound
         debug: Enable debug logging and visualization
-        score_weights: Weighted scoring for genome parameters
         enable_logging: Enable detailed logging output
         preset_dir: Directory for saving/loading presets
         brightness_base: Base brightness multiplier
-        brightness_audio_scale: Audio influence on brightness
         population_size: Number of organisms in the population
         fitness_image_res: Resolution for fitness readback (square)
         enable_visual_fitness: Use image-based fitness instead of parameter score
         enable_lineage: Enable memory DNA lineage tracking
-        enable_feedback_operators: Enable advanced feedback modes
         crossover_rate: Probability of crossover vs mutation in population
     """
 
@@ -186,16 +238,19 @@ class EvoConfig:
     mutation_strength_min: float = 0.01
     mutation_strength_max: float = 0.5
     debug: bool = False
-    score_weights: dict[str, float] = field(default_factory=dict)
     enable_logging: bool = True
     preset_dir: Path | None = None
     brightness_base: float = 0.85
-    brightness_audio_scale: float = 0.35
     population_size: int = 4
     fitness_image_res: int = 64
     enable_visual_fitness: bool = True
+    # Budgeted pixel-accurate fitness inside the steady-state loop: how many
+    # leading candidates are re-scored from a real render each frame, and how
+    # often (in frames) one population organism is rotated through the same
+    # measured-fitness path so stored objectives share one scale.
+    fitness_visual_candidates_per_frame: int = 1
+    fitness_visual_rescore_interval: int = 6
     enable_lineage: bool = True
-    enable_feedback_operators: bool = True
     crossover_rate: float = 0.3
     enable_ecosystem_memory: bool = False
     enable_dream_mode: bool = False
@@ -213,13 +268,10 @@ class EvoConfig:
     #   - entropy_low:  threshold below which a genome "refines"
     #   - stagnation_raise: entropy increment applied when fitness
     #       stagnation is detected, preventing local minima.
-    #   - stagnation_window: number of frames without fitness
-    #       improvement before stagnation is declared.
     # ------------------------------------------------------------------
     entropy_high: float = 0.7
     entropy_low: float = 0.2
     stagnation_raise: float = 0.15
-    stagnation_window: int = 120
 
     # ------------------------------------------------------------------
     # GPU memory management (OOM post-mortem)
@@ -240,23 +292,6 @@ class EvoConfig:
     novelty_history_min: int = 32
     memory_budget_mb: float = 4096.0
     memory_trim_enabled: bool = True
-
-    # ------------------------------------------------------------------
-    # Preset transitions (specs 70)
-    #   When a new genome / preset is promoted, the renderer can dissolve
-    #   from the previous frame into the new one using a shader transition
-    #   instead of an abrupt swap.  Each transition is a standalone .frag
-    #   in the ``transitions/`` directory that samples two textures
-    #   (``u_texture_from`` = the pre-transition frame, ``u_texture_to`` =
-    #   the new genome's first frame) and blends them over a progress
-    #   ramp.
-    # ------------------------------------------------------------------
-    enable_transitions: bool = True
-    transition_dir: Path | None = None
-    transition_kind: str = "crossfade"
-    transition_duration_secs: float = 0.9
-    transition_random: bool = True
-    transition_audio_reactive: bool = True
 
     # ------------------------------------------------------------------
     # Evolving post-effects (``effects/`` shader folder)
@@ -319,7 +354,8 @@ class EvoConfig:
     spatial_population_size: int = 18
     spatial_world_w: int = 64  # resource field grid resolution
     spatial_world_h: int = 64
-    ecosystem_step_hz: float = 30.0
+    spatial_world_d: int = 16  # resource field depth slices (3D volume)
+    enable_spatial_3d: bool = True  # organisms move in 3D (x, y, depth)
     enable_senses: bool = True  # 53 evolution of senses
     enable_organs: bool = True  # 54 internal organs
     enable_brain: bool = True  # 55 brain network
@@ -332,6 +368,12 @@ class EvoConfig:
     enable_migration: bool = True  # 58 migration
     enable_extinction: bool = True  # 59 extinction & recovery
     enable_energy_economy: bool = True  # 56 energy economy
+    # Heredity layer (evo_visualizer.heredity)
+    enable_epigenetics: bool = True  # heritable acquired trait marks
+    enable_sexual_reproduction: bool = True  # mate + crossover offspring
+    enable_hgt: bool = True  # horizontal gene transfer between species
+    sexual_reproduction_rate: float = 0.02  # background mating probability
+    hgt_rate: float = 0.01  # per-contact gene-transfer probability
     show_territories: bool = False  # debug overlay
     # Seconds between champion -> visual gene syncs. The copy is throttled
     # because it can invalidate the active shader: without a throttle a
@@ -351,7 +393,6 @@ class EvoConfig:
     cultural_steal_rate: float = 0.05
     cultural_modify_rate: float = 0.15
     cultural_teach_rate: float = 0.1
-    cultural_convergence_window: int = 10
 
     # ------------------------------------------------------------------
     # Persistent world textures (heat / food / life / species / damage /
@@ -370,7 +411,6 @@ class EvoConfig:
     enable_continuous_mutation: bool = True  # 18 per-frame drift
     enable_multi_objective: bool = True  # 19 Pareto fitness
     enable_novelty_search: bool = True  # 20 reward difference
-    enable_visual_novelty: bool = True  # 9 visual uniqueness vs history
     novelty_window_size: int = 200
     novelty_weight: float = 0.15
     enable_memory_evolution: bool = True  # 21 anticipation
@@ -404,7 +444,6 @@ class EvoConfig:
     enable_multi_species: bool = True  # 6 multi-species renderer
     max_species: int = 20  # 6 max species count
     enable_gpu_compute: bool = True  # 7 GPU compute fitness
-    enable_gpu_fitness_kernels: bool = True  # 7b GPU fitness kernels
     gpu_fitness_res: int = 64  # Resolution for GPU fitness reduction
     gpu_fitness_weights: dict[str, float] = field(
         default_factory=lambda: {
@@ -418,10 +457,28 @@ class EvoConfig:
             "energy": 0.05,
         }
     )
-    enable_continuous_world: bool = True  # 8 persistent world
     enable_dynamic_shader_graph: bool = True  # 9 shader graph invention
     enable_emergent_camera: bool = True  # 10 camera organism
     camera_population_size: int = 3  # 10 camera organisms
+
+    # ------------------------------------------------------------------
+    # 3D Ecosystem Scene (scene3d.py)
+    #   Renders spatial ecosystem organisms as instanced billboards in a
+    #   true 3D perspective scene driven by the emergent camera.  The
+    #   scene is rendered to its own FBO and blended with the main
+    #   evolved shader output by audio energy.
+    # ------------------------------------------------------------------
+    enable_3d_scene: bool = False
+    scene3d_billboard_size: float = 0.08  # base billboard size in world units
+    scene3d_blend: float = 0.6  # 0 = main shader only, 1 = 3D scene only
+    scene3d_fog: float = 0.3  # depth fog density
+    scene3d_glow: float = 0.4  # energy glow intensity
+    # Mesh layer: organisms also rendered as instanced 3D primitives
+    # (sphere/torus/cube/octahedron picked by species) with real lighting,
+    # sharing the scene camera and organism SSBO.  Audio bands drive
+    # scale pulse and beat kicks.
+    enable_scene3d_meshes: bool = True
+    scene3d_mesh_size: float = 0.10  # base mesh radius multiplier
 
     # ------------------------------------------------------------------
     # Adaptive LOD (spec 14)
@@ -432,36 +489,11 @@ class EvoConfig:
     feedback_history: int = 0
 
     # ------------------------------------------------------------------
-    # Specs 31-50: gene / module / renderer / ecosystem evolution
-    # ------------------------------------------------------------------
-    enable_gene_duplication: bool = True  # 31 copy & diverge genes
-    enable_gene_deletion: bool = True  # 32 prune unused genes
-    enable_gene_invention: bool = True  # 33 invent new genes
-    enable_genome_modules: bool = True  # 34 modular genome
-    enable_module_duplication: bool = True  # 35 duplicate modules
-    enable_module_fusion: bool = True  # 36 fuse modules
-    enable_module_death: bool = True  # 37 remove weak modules
-    enable_dynamic_shader_assembly: bool = True  # 38 swappable modules
-    enable_shader_graph_evolution: bool = True  # 39 evolve graph topology
-    enable_new_rendering_passes: bool = True  # 40 invent passes
-    enable_adaptive_resolution: bool = True  # 41 adaptive LOD
-    enable_self_profiling: bool = True  # 42 organism knows its cost
-    enable_energy_budget: bool = True  # 43 rendering costs energy
-    enable_gpu_ecology: bool = True  # 44 territorial GPU
-    enable_hybrid_organisms: bool = True  # 45 combine parents' modules
-    enable_coevolution: bool = True  # 46 predator/prey pressure
-    enable_visual_parasites: bool = True  # 47 small visual modifiers
-    enable_symbiosis: bool = True  # 48 cooperative links
-    enable_seasonal_evolution: bool = True  # 49 cycling environments
-    enable_evolutionary_memory_forest: bool = True  # 50 tree-based restart
-
-    # ------------------------------------------------------------------
     # Region-based rendering (ecosystem paints the screen together)
     # ------------------------------------------------------------------
     enable_region_rendering: bool = False
     region_layout: str = "split_left_right"
     region_count: int = 5
-    region_blend: float = 0.02
 
     # ------------------------------------------------------------------
     # Environmental niches (spec: niche-based evolution)
@@ -487,8 +519,6 @@ class EvoConfig:
     # mutations/frame count, adapt it every frame from GPU load, FPS,audio
     # energy, population diversity, fitness stagnation and species count.
     enable_dynamic_mutation_schedule: bool = True
-    steady_state_mutations_min: int = 0
-    steady_state_mutations_max: int = 12
     # Weighting of each driver on the requested mutation rate (0..1).  Set a
     # weight to 0 to disable that channel entirely without code changes.
     schedule_weight_gpu: float = 0.9  # high GPU load -> fewer mutations
@@ -508,6 +538,8 @@ class EvoConfig:
     diversity_recompute_interval: int = 4
     elite_fraction: float = 0.15
     tournament_size: int = 4
+    immigration_rate: float = 0.02
+    speciation_mate_rate: float = 0.5
     enable_gene_fitness_tracking: bool = True
     champion_migration_interval_secs: float = 30.0
 
@@ -590,17 +622,13 @@ class EvoConfig:
     perf_max_bloom_passes: int = 4
     perf_min_dof_samples: int = 2
     perf_max_dof_samples: int = 16
+    # Feed the shader graph's estimated fps_cost into the Pareto "performance"
+    # objective so expensive genomes lose selection pressure when the renderer
+    # is below its FPS target.
+    enable_perf_aware_evolution: bool = True
 
     def __post_init__(self):
-        """Initialize default score weights if not provided."""
-        if not self.score_weights:
-            self.score_weights = {
-                "warp": 0.45,
-                "noise_scale": 0.20,
-                "feedback": 0.20,
-                "symmetry": 0.15,
-            }
-
+        """Validate and normalise config values."""
         # Ensure preset_dir exists
         if self.preset_dir:
             self.preset_dir = Path(self.preset_dir)
@@ -619,11 +647,11 @@ class EvoConfig:
         self.spatial_population_size = max(2, int(self.spatial_population_size))
         self.spatial_world_w = max(8, int(self.spatial_world_w))
         self.spatial_world_h = max(8, int(self.spatial_world_h))
+        self.spatial_world_d = max(4, int(getattr(self, "spatial_world_d", 16)))
         self.lod_near_px = max(1, int(self.lod_near_px))
         self.lod_far_px = max(1, int(self.lod_far_px))
         if self.lod_far_px > self.lod_near_px:
             self.lod_far_px, self.lod_near_px = self.lod_near_px, self.lod_far_px
-        self.ecosystem_step_hz = max(1.0, float(self.ecosystem_step_hz))
         self.spatial_mode = str(getattr(self, "spatial_mode", "territories")).lower()
         valid_modes = {"territories", "colonies", "clouds", "flocks", "cells", "islands", "veins"}
         if self.spatial_mode not in valid_modes:
@@ -643,12 +671,12 @@ class EvoConfig:
         # Validate steady-state evolution config
         self.enable_steady_state_evolution = bool(self.enable_steady_state_evolution)
         self.steady_state_mutations_per_frame = max(1, int(self.steady_state_mutations_per_frame))
-        self.steady_state_mutations_min = max(0, int(self.steady_state_mutations_min))
-        self.steady_state_mutations_max = max(
-            self.steady_state_mutations_min + 1, int(self.steady_state_mutations_max)
-        )
         self.elite_fraction = max(0.0, min(0.5, float(self.elite_fraction)))
         self.tournament_size = max(2, int(self.tournament_size))
+        self.immigration_rate = max(0.0, min(1.0, float(self.immigration_rate)))
+        self.speciation_mate_rate = max(
+            0.0, min(1.0, float(self.speciation_mate_rate))
+        )
         self.enable_gene_fitness_tracking = bool(self.enable_gene_fitness_tracking)
         self.champion_migration_interval_secs = max(
             5.0, float(self.champion_migration_interval_secs)
@@ -735,8 +763,8 @@ class EvoConfig:
             ]
         validated = []
         seen = set()
-        for tier in self.res_tiers:
-            tier = copy.deepcopy(tier)
+        for raw_tier in self.res_tiers:
+            tier = copy.deepcopy(raw_tier)
             tier.name = str(tier.name)
             tier.res = max(4, int(tier.res))
             tier.population_size = max(1, int(tier.population_size))
@@ -751,27 +779,13 @@ class EvoConfig:
         # Validate cultural evolution config
         self.enable_cultural_evolution = bool(self.enable_cultural_evolution)
 
-        # Validate preset transition config
-        self.enable_transitions = bool(self.enable_transitions)
-        if self.transition_dir:
-            self.transition_dir = Path(self.transition_dir)
-            self.transition_dir.mkdir(parents=True, exist_ok=True)
-        self.transition_kind = str(getattr(self, "transition_kind", "crossfade")).lower()
-        self.transition_duration_secs = max(
-            0.0, float(getattr(self, "transition_duration_secs", 0.9))
-        )
-        self.transition_random = bool(getattr(self, "transition_random", True))
-        self.transition_audio_reactive = bool(
-            getattr(self, "transition_audio_reactive", True)
-        )
-
         # Validate evolving post-effects config
         self.enable_effects = bool(getattr(self, "enable_effects", True))
         if self.effects_dir is not None:
             self.effects_dir = Path(self.effects_dir)
         elif self.enable_effects:
-            # Default: the repo-level ``effects/`` folder next to this package.
-            self.effects_dir = Path(__file__).resolve().parent.parent / "effects"
+            # Default: the packaged ``effects/`` bundle.
+            self.effects_dir = asset_dir("effects")
         self.effects_evolve_secs = max(
             1.0, float(getattr(self, "effects_evolve_secs", 14.0))
         )
@@ -794,10 +808,8 @@ class EvoConfig:
         if self.folder_shaders_dir is not None:
             self.folder_shaders_dir = Path(self.folder_shaders_dir)
         elif self.enable_folder_visualizer:
-            # Default: the repo-level ``shaders/`` folder next to this package.
-            self.folder_shaders_dir = (
-                Path(__file__).resolve().parent.parent / "shaders"
-            )
+            # Default: the packaged ``shaders/`` bundle.
+            self.folder_shaders_dir = asset_dir("shaders")
         self.folder_evolve_secs = max(
             1.0, float(getattr(self, "folder_evolve_secs", 18.0))
         )
@@ -815,11 +827,144 @@ class EvoConfig:
         self.cultural_steal_rate = max(0.0, min(1.0, float(self.cultural_steal_rate)))
         self.cultural_modify_rate = max(0.0, min(1.0, float(self.cultural_modify_rate)))
         self.cultural_teach_rate = max(0.0, min(1.0, float(self.cultural_teach_rate)))
-        self.cultural_convergence_window = max(1, int(self.cultural_convergence_window))
+
+        # Coerce every feature flag to a real bool (from_dict may pass
+        # arbitrary JSON scalars).
+        for _f in self.__dataclass_fields__:
+            if _f.startswith("enable_"):
+                setattr(self, _f, bool(getattr(self, _f)))
+
+        # Unit-interval scalars (rates, weights, opacity).
+        for _f in (
+            "feedback_alpha",
+            "brightness_base",
+            "music_pressure_weight",
+            "novelty_weight",
+            "niche_fitness_scale",
+            "niche_migration_rate",
+            "niche_overlay_opacity",
+            "sexual_reproduction_rate",
+            "hgt_rate",
+            "organism_map_strength",
+        ):
+            v = float(getattr(self, _f))
+            setattr(self, _f, max(0.0, min(1.0, v)))
+
+        # Non-negative scalars.
+        for _f in (
+            "effects_param_mutation",
+            "folder_param_mutation",
+            "stagnation_raise",
+            "schedule_weight_gpu",
+            "schedule_weight_fps",
+            "schedule_weight_audio",
+            "schedule_weight_diversity",
+            "schedule_weight_stagnation",
+            "schedule_weight_species",
+        ):
+            setattr(self, _f, max(0.0, float(getattr(self, _f))))
+
+        # Positive sizes / counts (ints).
+        for _f, _lo in (
+            ("feedback_res", 16),
+            ("fitness_image_res", 8),
+            ("shader_cache_max_size", 1),
+            ("replay_max_frames", 8),
+            ("replay_max_frames_min", 1),
+            ("feedback_history_min", 0),
+            ("lineage_max_records", 16),
+            ("lineage_max_records_min", 1),
+            ("novelty_history_max", 8),
+            ("novelty_history_min", 1),
+            ("novelty_window_size", 8),
+            ("gpu_fitness_res", 16),
+            ("camera_population_size", 1),
+            ("max_species", 1),
+            ("organism_map_res", 4),
+            ("organism_map_max_tiles", 1),
+            ("organism_map_update_interval", 1),
+            ("async_shader_max_pending", 1),
+            ("async_shader_uploads_per_frame", 1),
+            ("fitness_visual_candidates_per_frame", 0),
+            ("fitness_visual_rescore_interval", 1),
+            ("effects_texture_max_size", 64),
+            ("effects_texture_cache_size", 1),
+            ("region_count", 1),
+        ):
+            setattr(self, _f, max(_lo, int(getattr(self, _f))))
+
+        # Positive magnitudes (floats).
+        for _f, _lo in (
+            ("memory_watchdog_mb", 16.0),
+            ("memory_budget_mb", 16.0),
+            ("replay_window_secs", 1.0),
+            ("effects_texture_evolve_secs", 1.0),
+        ):
+            setattr(self, _f, max(_lo, float(getattr(self, _f))))
+
+        # Ordering constraints.
+        self.mutation_strength_min = max(
+            0.0, min(float(self.mutation_strength_min), float(self.mutation_strength_max))
+        )
+        self.mutation_strength_max = max(float(self.mutation_strength_min), float(self.mutation_strength_max))
+        self.mutation_strength = max(
+            self.mutation_strength_min,
+            min(float(self.mutation_strength), self.mutation_strength_max),
+        )
+        if self.entropy_high <= self.entropy_low:
+            self.entropy_high = self.entropy_low + 0.1
+        self.replay_max_frames = max(self.replay_max_frames, self.replay_max_frames_min)
+        self.lineage_max_records = max(self.lineage_max_records, self.lineage_max_records_min)
+        self.novelty_history_max = max(self.novelty_history_max, self.novelty_history_min)
+        self.memory_budget_mb = max(self.memory_budget_mb, self.memory_watchdog_mb)
+
+        # GPU fitness weights: keep them non-negative and normalised-ish.
+        if isinstance(self.gpu_fitness_weights, dict):
+            self.gpu_fitness_weights = {
+                str(k): max(0.0, float(v)) for k, v in self.gpu_fitness_weights.items()
+            }
 
     # ------------------------------------------------------------------
-    # Profile / serialisation helpers
+    # Sections / serialisation helpers
     # ------------------------------------------------------------------
+    @classmethod
+    def field_sections(cls) -> dict[str, list[str]]:
+        """Map each config section to its field names, in definition order.
+
+        Derived from ``_SECTION_ANCHORS`` + ``__dataclass_fields__`` order so
+        it always covers every field exactly once.  Raises ``ValueError`` if
+        an anchor doesn't name a real field (a renamed field would silently
+        reassign sections otherwise).
+        """
+        fields = list(cls.__dataclass_fields__)
+        anchors = [(name, field_name) for name, field_name in _SECTION_ANCHORS]
+        for _section, anchor in anchors:
+            if anchor not in cls.__dataclass_fields__:
+                raise ValueError(f"Unknown section anchor field: {anchor}")
+        sections: dict[str, list[str]] = {}
+        for i, (section, anchor) in enumerate(anchors):
+            start = fields.index(anchor)
+            end = fields.index(anchors[i + 1][1]) if i + 1 < len(anchors) else len(fields)
+            sections[section] = fields[start:end]
+        return sections
+
+    @classmethod
+    def section_fields(cls, section: str) -> list[str]:
+        """Field names belonging to *section* (see :meth:`field_sections`)."""
+        return cls.field_sections().get(section, [])
+
+    def section_dict(self, section: str) -> dict[str, Any]:
+        """Current values of the fields in *section*."""
+        return {name: getattr(self, name) for name in self.section_fields(section)}
+
+    def to_grouped_dict(self) -> dict[str, dict[str, Any]]:
+        """Like :meth:`to_dict` but nested by section — handy for settings UIs."""
+        flat = self.to_dict()
+        return {
+            section: {name: flat[name] for name in names}
+            for section, names in self.field_sections().items()
+        }
+
     def apply_profile(self, profile: str) -> None:
         """Apply a named feature profile (minimal/spatial/gpu/full).
 
@@ -866,7 +1011,7 @@ class EvoConfig:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> EvoConfig:
         """Reconstruct from a serialised dict (tolerant of unknown keys)."""
-        valid = {f for f in cls.__dataclass_fields__}
+        valid = set(cls.__dataclass_fields__)
         kwargs = {k: v for k, v in d.items() if k in valid}
         # Coerce res_tiers dicts back into MultiResTier objects.
         if isinstance(kwargs.get("res_tiers"), list):

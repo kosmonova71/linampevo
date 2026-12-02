@@ -4,15 +4,55 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from evo.genome_base import GenomeBase
 from evo_visualizer.genomes import VisualGenome
 
 logger = logging.getLogger(__name__)
+
+_PARAM_RANGES: dict[str, tuple[float, float]] | None = None
+
+
+def _param_ranges() -> dict[str, tuple[float, float]]:
+    """Merged ``BOUNDS`` table from the gene modules, keyed by flat param name.
+
+    Used to normalise the flat-parameter distance fallback so a difference of
+    one gene is comparable across genes with very different numeric ranges.
+    """
+    global _PARAM_RANGES
+    if _PARAM_RANGES is None:
+        ranges: dict[str, tuple[float, float]] = {}
+        try:
+            import importlib
+
+            for mod_name in (
+                "camera_genes",
+                "field_genes",
+                "colour_genes",
+                "particle_genes",
+                "feedback_genes",
+                "lighting_genes",
+                "behaviour_genes",
+            ):
+                mod = importlib.import_module(f"evo_renderer.genes.{mod_name}")
+                bounds = getattr(mod, "BOUNDS", None)
+                if isinstance(bounds, dict):
+                    for k, ab in bounds.items():
+                        try:
+                            lo, hi = float(ab[0]), float(ab[1])
+                        except (TypeError, ValueError, IndexError):
+                            continue
+                        ranges.setdefault(str(k), (lo, hi))
+        except Exception:
+            pass
+        _PARAM_RANGES = ranges
+    return _PARAM_RANGES
 
 
 class Population:
@@ -45,6 +85,8 @@ class Population:
         max_mutation_rate: float = 0.3,
         speciation_threshold: float = 0.3,
         diversity_target: float = 0.4,
+        immigration_rate: float = 0.02,
+        speciation_mate_rate: float = 0.5,
     ):
         self.size = max(1, int(size))
         self.crossover_rate = float(crossover_rate)
@@ -64,6 +106,13 @@ class Population:
         self._max_mutation_rate = max(0.0, min(1.0, float(max_mutation_rate)))
         self._speciation_threshold = max(0.0, min(1.0, float(speciation_threshold)))
         self._diversity_target = max(0.0, min(1.0, float(diversity_target)))
+        self._immigration_rate = max(0.0, min(1.0, float(immigration_rate)))
+        self._speciation_mate_rate = max(0.0, min(1.0, float(speciation_mate_rate)))
+
+        # Diversity bookkeeping refreshed each evolve() call.
+        self._last_diversity: float | None = None
+        self._isolation: dict[int, float] = {}
+        self._total_immigrants = 0
 
         # Species tracking
         self._species: dict[int, dict] = {}  # species_id -> {members, centroid, age}
@@ -77,6 +126,7 @@ class Population:
 
         if genome_factory is None:
             genome_factory = _default_factory
+        self._genome_factory = genome_factory
 
         for _ in range(self.size):
             g = genome_factory()
@@ -92,14 +142,6 @@ class Population:
                     g.age_one_generation()
                 else:
                     g.age = getattr(g, "age", 0) + 1
-
-            # Build a lineage -> organism lookup once so parent selection
-            # never raises StopIteration when lineages collide or the Pareto
-            # front returns ids that are not present in the current list.
-            lineage_map: dict[str, Any] = {}
-            for g in self.organisms:
-                lin = getattr(g, "lineage", None) or str(id(g))
-                lineage_map[lin] = g
 
             # Evaluate all organisms and build Pareto front.
             front = ParetoFront()
@@ -121,7 +163,7 @@ class Population:
                     )
                     if hasattr(g, "objectives"):
                         g.objectives = objectives
-                front.add(getattr(g, "lineage", str(id(g))), objectives)
+                front.add(self._key_of(g), objectives)
                 scored.append((objectives.scalar(), g))
 
             front.build()
@@ -132,7 +174,7 @@ class Population:
             # Re-sort after fitness sharing
             scored.sort(
                 key=lambda x: (
-                    front.rank_of(getattr(x[1], "lineage", str(id(x[1])))),
+                    front.rank_of(self._key_of(x[1])),
                     -x[0],
                 )
             )
@@ -146,6 +188,23 @@ class Population:
             # Adaptive mutation rate based on diversity
             self._adapt_mutation_rate(scored)
 
+            # Parent-selection weights combine Pareto rank, niche-shared
+            # fitness and phenotypic isolation so crowded clones cannot
+            # monopolise reproduction. Species ids feed speciation-aware
+            # mating below.
+            weights = self._parent_weights(scored, front)
+            species_of = self._species_map()
+
+            # Immigration: when diversity collapses well below target, boost
+            # the rate at which fresh genomes enter the population. Mutation
+            # alone cannot reintroduce genetic material that was lost.
+            diversity = (
+                self._last_diversity if self._last_diversity is not None else 1.0
+            )
+            immigrant_p = self._immigration_rate
+            if diversity < self._diversity_target * 0.35:
+                immigrant_p *= 4.0
+
             elite_count = max(1, int(self.size * self._elite_fraction))
             elite = scored[:elite_count]
             new_organisms: list[Any] = [g.clone() for _, g in elite]
@@ -157,26 +216,35 @@ class Population:
                 # Use adaptive mutation rate
                 mutation_rate = self._current_mutation_rate
 
-                if random.random() < self.crossover_rate and len(new_organisms) >= 2:
-                    parent_ids = front.select(k=2)
-                    parent_a = lineage_map.get(parent_ids[0])
-                    parent_b = lineage_map.get(parent_ids[1])
-                    if parent_a is None or parent_b is None:
-                        parent_a = self._tournament_select(scored)[1]
-                        parent_b = self._tournament_select(scored)[1]
-                    child = parent_a.crossover(parent_b)
+                if immigrant_p > 0.0 and random.random() < immigrant_p:
+                    child = self._genome_factory()
+                    self._total_immigrants += 1
+                    if hasattr(child, "compute_entropy"):
+                        child.compute_entropy()
+                elif random.random() < self.crossover_rate and len(scored) >= 2:
+                    parent_a = self._select_parent(scored, weights, species_of)
+                    parent_b = self._select_parent(
+                        scored,
+                        weights,
+                        species_of,
+                        anchor=parent_a,
+                        same_species=random.random() < self._speciation_mate_rate,
+                    )
+                    if parent_b is parent_a:
+                        child = parent_a.clone()
+                    else:
+                        child = parent_a.crossover(parent_b)
                     child.mutate(strength=mutation_rate)
+                    if hasattr(child, "parent_id"):
+                        child.parent_id = self._key_of(parent_a)
                     if hasattr(child, "compute_entropy"):
                         child.compute_entropy()
                 else:
-                    parent_ids = front.select(k=1)
-                    parent = lineage_map.get(parent_ids[0])
-                    if parent is None:
-                        parent = self._tournament_select(scored)[1]
+                    parent = self._select_parent(scored, weights, species_of)
                     child = parent.clone()
                     child.mutate(strength=mutation_rate)
                     if hasattr(child, "parent_id"):
-                        child.parent_id = parent.lineage
+                        child.parent_id = self._key_of(parent)
                     if hasattr(child, "compute_entropy"):
                         child.compute_entropy()
 
@@ -187,37 +255,97 @@ class Population:
             self.organisms = new_organisms[: self.size]
             self._generation += 1
 
+    def _org_distance(self, a: Any, b: Any) -> float | None:
+        """Phenotypic distance via the genome's own ``distance()``.
+
+        Returns ``None`` when the genome class does not override the
+        :class:`GenomeBase` no-op default, so callers can fall back to the
+        flat-parameter distance.  Values are clamped to the 0..1 contract.
+        """
+        metric = getattr(a, "distance", None)
+        if not callable(metric):
+            return None
+        base_impl = getattr(GenomeBase, "distance", None)
+        impl = getattr(metric, "__func__", metric)
+        if base_impl is not None and impl is base_impl:
+            return None
+        try:
+            d = float(metric(b))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return min(1.0, max(0.0, d))
+
+    def _pair_distance(self, org_i: Any, org_j: Any) -> float:
+        """Distance between two organisms: native metric first, params fallback."""
+        d = self._org_distance(org_i, org_j)
+        if d is not None:
+            return d
+        return self._genome_distance(self._genome_params(org_i), self._genome_params(org_j))
+
+    @staticmethod
+    def _key_of(g: Any) -> str:
+        """Stable population key for an organism.
+
+        ``lineage`` may legitimately be ``None`` on freshly built genomes;
+        ``getattr`` defaults do not catch that, so fall back to ``id``.
+        """
+        lin = getattr(g, "lineage", None)
+        return lin if lin else str(id(g))
+
     def _apply_fitness_sharing(self, scored: list[tuple[float, Any]], front: Any) -> None:
         """Apply fitness sharing to maintain diversity.
 
         Fitness sharing reduces the fitness of individuals that are similar
         to many others, encouraging the population to spread across the
         Pareto front.
+
+        The pairwise distance matrix is computed once and reused for three
+        things: the sharing kernel itself, adaptive ``sigma`` (set near the
+        median separation so sharing stays meaningful across genome types
+        with different distance scales), and per-organism nearest-neighbour
+        isolation consumed by :meth:`_parent_weights`. The mean pairwise
+        distance is cached in ``_last_diversity`` for
+        :meth:`_adapt_mutation_rate` and the immigration check.
         """
-        if len(scored) < 2:
+        self._last_diversity = None
+        self._isolation = {}
+        n = len(scored)
+        if n < 2:
             return
 
-        # Calculate pairwise distances
-        n = len(scored)
-        shared_fitness = [0.0] * n
-
+        dist = [[0.0] * n for _ in range(n)]
+        flat: list[float] = []
         for i in range(n):
-            _, org_i = scored[i]
-            params_i = org_i.params if hasattr(org_i, 'params') else {}
+            org_i = scored[i][1]
+            for j in range(i + 1, n):
+                d = self._pair_distance(org_i, scored[j][1])
+                dist[i][j] = dist[j][i] = d
+                flat.append(d)
 
+        if flat:
+            flat.sort()
+            median = flat[len(flat) // 2]
+            # Aim for the sharing radius near the typical separation: too
+            # small and nobody shares fitness, too large and everybody does.
+            self._fitness_sharing_sigma = min(0.5, max(0.02, median * 0.5))
+            self._last_diversity = sum(flat) / len(flat)
+
+        sigma = self._fitness_sharing_sigma
+        alpha = self._fitness_sharing_alpha
+        shared_fitness = [0.0] * n
+        for i in range(n):
             niche_count = 0.0
+            min_dist = float("inf")
             for j in range(n):
                 if i == j:
                     continue
-                _, org_j = scored[j]
-                params_j = org_j.params if hasattr(org_j, 'params') else {}
-
-                # Calculate normalized distance
-                dist = self._genome_distance(params_i, params_j)
-                if dist < self._fitness_sharing_sigma:
+                d = dist[i][j]
+                if d < min_dist:
+                    min_dist = d
+                if d < sigma:
                     # Sharing function: 1 - (dist/sigma)^alpha
-                    sh = 1.0 - (dist / self._fitness_sharing_sigma) ** self._fitness_sharing_alpha
-                    niche_count += sh
+                    niche_count += 1.0 - (d / sigma) ** alpha
+            self._isolation[id(scored[i][1])] = min_dist
 
             # Shared fitness = raw_fitness / (1 + niche_count)
             raw_fitness = scored[i][0]
@@ -226,6 +354,21 @@ class Population:
         # Update scored with shared fitness
         for i in range(n):
             scored[i] = (shared_fitness[i], scored[i][1])
+
+    @staticmethod
+    def _genome_params(org: Any) -> dict:
+        """Return a flat numeric param dict for *org*, whichever genome type."""
+        params = getattr(org, "params", None)
+        if isinstance(params, dict):
+            return params
+        all_params = getattr(org, "_all_params", None)
+        if callable(all_params):
+            try:
+                result = all_params()
+            except Exception:
+                return {}
+            return result if isinstance(result, dict) else {}
+        return {}
 
     def _genome_distance(self, params1: dict, params2: dict) -> float:
         """Calculate normalized distance between two genome parameter sets."""
@@ -236,53 +379,84 @@ class Population:
         if not common_keys:
             return 1.0
 
+        ranges = _param_ranges()
         total_dist = 0.0
         count = 0
         for k in common_keys:
             v1 = params1[k]
             v2 = params2[k]
             if isinstance(v1, (int, float)) and isinstance(v2, (int, float)):
-                total_dist += abs(float(v1) - float(v2))
+                diff = abs(float(v1) - float(v2))
+                bound = ranges.get(k)
+                if bound is not None:
+                    span = max(abs(bound[1] - bound[0]), 1e-6)
+                    total_dist += min(diff / span, 1.0)
+                else:
+                    denom = max(abs(float(v1)), abs(float(v2)), 1.0)
+                    total_dist += min(diff / denom, 1.0)
                 count += 1
 
         return total_dist / max(count, 1)
 
     def _update_species(self, scored: list[tuple[float, Any]]) -> None:
-        """Update species tracking for speciation support."""
-        # Assign organisms to species based on genetic distance
+        """Update species tracking for speciation support.
+
+        Organisms rejoin a previous-generation species when they fall within
+        the speciation threshold of its centroid (nearest centroid wins), so
+        species ids remain stable across generations instead of being
+        renumbered from zero on every call. Unassigned organisms found new
+        singleton species with fresh ids from a monotonic counter, preserving
+        ``age`` for continuing species.
+        """
         new_species: dict[int, dict] = {}
-        next_sid = 0
+        next_fresh = self._next_species_id
+
+        def _fresh_sid() -> int:
+            nonlocal next_fresh
+            while next_fresh in self._species or next_fresh in new_species:
+                next_fresh += 1
+            sid = next_fresh
+            next_fresh += 1
+            return sid
 
         for _, org in scored:
-            assigned = False
-
-            # Try to assign to existing species
+            best_sid = None
+            best_dist = self._speciation_threshold
             for sid, sp_data in self._species.items():
                 centroid = sp_data.get('centroid')
-                if centroid is not None:
-                    dist = org.distance(centroid) if hasattr(org, 'distance') else 1.0
-                    if dist < self._speciation_threshold:
-                        # Assign to this species
-                        if sid not in new_species:
-                            new_species[sid] = {'members': [], 'centroid': None, 'age': sp_data.get('age', 0) + 1}
-                        new_species[sid]['members'].append(org)
-                        assigned = True
-                        break
+                if centroid is None:
+                    continue
+                dist = self._pair_distance(org, centroid)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_sid = sid
 
-            if not assigned:
-                # Create new species
-                new_species[next_sid] = {'members': [org], 'centroid': None, 'age': 0}
-                next_sid += 1
+            if best_sid is not None:
+                old = self._species[best_sid]
+                entry = new_species.setdefault(
+                    best_sid,
+                    {
+                        'members': [],
+                        'centroid': old.get('centroid'),
+                        'age': old.get('age', 0) + 1,
+                    },
+                )
+                entry['members'].append(org)
+            else:
+                sid = _fresh_sid()
+                new_species[sid] = {'members': [org], 'centroid': None, 'age': 0}
+
+        self._next_species_id = next_fresh
 
         # Recompute centroids
-        for sid, sp_data in new_species.items():
+        for sp_data in new_species.values():
             members = sp_data['members']
             if len(members) > 1:
                 centroid = members[0].clone()
                 param_sums: dict[str, float] = {}
                 param_counts: dict[str, int] = {}
                 for m in members:
-                    params = m.params if hasattr(m, 'params') else {}
+                    params = self._genome_params(m)
                     for k, v in params.items():
                         if isinstance(v, (int, float)):
                             param_sums[k] = param_sums.get(k, 0.0) + float(v)
@@ -306,23 +480,23 @@ class Population:
         if len(scored) < 2:
             return
 
-        # Calculate average pairwise distance (diversity)
-        total_dist = 0.0
-        count = 0
-        for i in range(len(scored)):
-            _, org_i = scored[i]
-            params_i = org_i.params if hasattr(org_i, 'params') else {}
-            for j in range(i + 1, len(scored)):
-                _, org_j = scored[j]
-                params_j = org_j.params if hasattr(org_j, 'params') else {}
-                dist = self._genome_distance(params_i, params_j)
-                total_dist += dist
-                count += 1
+        # Reuse the mean pairwise distance already computed by
+        # _apply_fitness_sharing; only recompute if it is unavailable.
+        avg_diversity = self._last_diversity
+        if avg_diversity is None:
+            total_dist = 0.0
+            count = 0
+            for i in range(len(scored)):
+                _, org_i = scored[i]
+                for j in range(i + 1, len(scored)):
+                    _, org_j = scored[j]
+                    dist = self._pair_distance(org_i, org_j)
+                    total_dist += dist
+                    count += 1
 
-        if count == 0:
-            return
-
-        avg_diversity = total_dist / count
+            if count == 0:
+                return
+            avg_diversity = total_dist / count
 
         # Adjust mutation rate: increase if diversity is low, decrease if high
         if avg_diversity < self._diversity_target * 0.5:
@@ -344,6 +518,80 @@ class Population:
                 self._current_mutation_rate *= 0.99
             else:
                 self._current_mutation_rate *= 1.01
+
+    def _species_map(self) -> dict[str, int]:
+        """Map organism key -> species id for the current generation."""
+        out: dict[str, int] = {}
+        for sid, sp_data in self._species.items():
+            for member in sp_data.get('members', []):
+                out[self._key_of(member)] = sid
+        return out
+
+    def _parent_weights(self, scored: list[tuple[float, Any]], front: Any) -> list[float]:
+        """Selection weights combining rank, shared fitness and isolation.
+
+        ``ParetoFront.select`` only sees Pareto rank, so crowded front-0
+        clones out-breed genetically distinct organisms. These weights keep
+        exponential rank pressure but multiply by the niche-shared fitness
+        (already penalised for crowding) and by nearest-neighbour isolation,
+        giving phenotypically novel organisms extra reproductive opportunities.
+        """
+        iso_vals = [self._isolation.get(id(g), 0.0) for _, g in scored]
+        max_iso = max(iso_vals) or 1.0
+        max_shared = max((s for s, _ in scored), default=0.0) or 1.0
+        weights: list[float] = []
+        for (shared, g), iso in zip(scored, iso_vals, strict=True):
+            rank = front.rank_of(self._key_of(g))
+            w = math.exp(-2.0 * rank)
+            w *= 0.05 + shared / max_shared
+            w *= 0.3 + iso / max_iso
+            weights.append(max(w, 1e-12))
+        return weights
+
+    def _select_parent(
+        self,
+        scored: list[tuple[float, Any]],
+        weights: list[float],
+        species_of: dict[str, int] | None = None,
+        anchor: Any = None,
+        same_species: bool = False,
+    ) -> Any:
+        """Weighted-random parent pick honouring species constraints.
+
+        When ``anchor`` is given, candidates are restricted to its species
+        (``same_species=True``) or to other species, implementing
+        speciation-aware mating. Falls back to the whole population when a
+        filter would leave no candidates (e.g. a singleton species).
+        """
+        idxs = list(range(len(scored)))
+        if anchor is not None and species_of:
+            anchor_sid = species_of.get(self._key_of(anchor))
+            if anchor_sid is not None:
+                idxs = [
+                    i
+                    for i in idxs
+                    if scored[i][1] is not anchor
+                    and (
+                        species_of.get(self._key_of(scored[i][1])) == anchor_sid
+                        if same_species
+                        else species_of.get(self._key_of(scored[i][1])) != anchor_sid
+                    )
+                ]
+        if not idxs:
+            idxs = [i for i in range(len(scored)) if scored[i][1] is not anchor]
+        if not idxs:
+            idxs = list(range(len(scored)))
+
+        total = sum(weights[i] for i in idxs)
+        if total <= 0.0:
+            return scored[random.choice(idxs)][1]
+        r = random.random() * total
+        acc = 0.0
+        for i in idxs:
+            acc += weights[i]
+            if r <= acc:
+                return scored[i][1]
+        return scored[idxs[-1]][1]
 
     def _tournament_select(self, scores):
         contestants = random.sample(scores, min(self._tournament_size, len(scores)))
@@ -375,11 +623,11 @@ class Population:
                     from evo_bio.pareto import Objectives
 
                     obj = Objectives()
-                front.add(getattr(g, "lineage", str(id(g))), obj)
+                front.add(self._key_of(g), obj)
             front.build()
             best_id = front.best()
             for g in self.organisms:
-                if getattr(g, "lineage", str(id(g))) == best_id:
+                if self._key_of(g) == best_id:
                     return g
             return self.organisms[0]
 
@@ -392,10 +640,8 @@ class Population:
                 total_dist = 0.0
                 count = 0
                 for i in range(len(self.organisms)):
-                    params_i = self.organisms[i].params if hasattr(self.organisms[i], 'params') else {}
                     for j in range(i + 1, len(self.organisms)):
-                        params_j = self.organisms[j].params if hasattr(self.organisms[j], 'params') else {}
-                        dist = self._genome_distance(params_i, params_j)
+                        dist = self._pair_distance(self.organisms[i], self.organisms[j])
                         total_dist += dist
                         count += 1
                 if count > 0:
@@ -410,6 +656,7 @@ class Population:
                 "avg_species_age": sum(s['age'] for s in self._species.values()) / max(len(self._species), 1),
                 "diversity": diversity,
                 "mutation_rate": self._current_mutation_rate,
+                "immigrants": self._total_immigrants,
             }
 
 
@@ -429,17 +676,27 @@ class MemoryDNA:
         """Load lineage records from disk."""
         try:
             if self._lineage_file.exists():
-                with open(self._lineage_file) as f:
+                with self._lineage_file.open() as f:
                     self._records = json.load(f)
         except (OSError, json.JSONDecodeError) as e:
             logger.debug("Failed to load lineage records: %s", e)
             self._records = {}
+        # Legacy records stored a full ``genome.to_dict()`` snapshot per
+        # lineage (the file grew to tens of MB), which made every periodic
+        # ``_save`` a multi-second render-thread stall.  The params payload is
+        # write-only — nothing reads it back — so drop it on load; new records
+        # store the compact shader signature instead.
+        for rec in self._records.values():
+            if isinstance(rec, dict):
+                rec.pop("params", None)
 
     def _save(self) -> None:
-        """Save lineage records to disk."""
+        """Save lineage records to disk (atomic write-then-rename)."""
         try:
-            with open(self._lineage_file, "w") as f:
-                json.dump(self._records, f, indent=2, default=str)
+            tmp = self._lineage_file.with_name(self._lineage_file.name + ".tmp")
+            with tmp.open("w") as f:
+                json.dump(self._records, f, default=str)
+            tmp.replace(self._lineage_file)
         except Exception as e:
             logger.warning(f"Failed to save lineage: {e}")
 
@@ -450,13 +707,25 @@ class MemoryDNA:
             genome: Genome to record
         """
         objectives = getattr(genome, "objectives", None)
+        params = None
+        sig_factory = getattr(genome, "shader_signature", None)
+        if callable(sig_factory):
+            try:
+                params = sig_factory()
+            except Exception:
+                params = None
+        if params is None:
+            try:
+                params = genome.to_dict()
+            except Exception:
+                params = {}
         record = {
             "parent": genome.parent_id,
             "generation": genome.generation,
             "objectives": objectives.to_dict() if objectives else {},
             "mutations": list(genome.mutations[-10:]),
             "timestamp": time.time(),
-            "params": genome.to_dict(),
+            "params": params,
         }
         self._records[genome.lineage] = record
         # Bound the in-memory lineage log so it cannot grow without limit over
@@ -525,8 +794,11 @@ class MemoryDNA:
                 "timestamp": time.time(),
             }
 
-            with open(path, "w") as f:
+            path = Path(path)
+            tmp = path.with_name(path.name + ".tmp")
+            with tmp.open("w") as f:
                 json.dump(preset, f, indent=2, default=str)
+            tmp.replace(path)
             return True
         except Exception as e:
             logger.warning(f"Failed to export preset: {e}")
