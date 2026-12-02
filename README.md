@@ -1,9 +1,25 @@
-# LinAmp Evo
+# Projects
 
 A mixed Python workspace containing **LinAmp** (a GTK4 music player with an
 evolutionary shader visualizer) and the **EvoRenderer** ecosystem — a large
 set of scripts and packages for evolving and rendering procedural GLSL
 visualizations, many of which power LinAmp's visualizer.
+
+## About
+
+This repository is a personal Python workspace centred on **LinAmp**, an
+XMMS-style GTK4 music player for Linux. LinAmp plays local music, podcasts,
+and internet radio, and features a real-time visualizer driven by an
+evolutionary shader system: GLSL shader populations are mutated, fitness-scored
+against live audio analysis, and rendered with OpenGL.
+
+The same workspace also contains the supporting **EvoRenderer** ecosystem —
+modular GLSL shader modules, genome/mutation databases, and simulation state —
+used to develop and run those evolving visualizations standalone.
+
+LinAmp is written in Python (≥ 3.11) using GTK4 via PyGObject and GStreamer
+for playback. System dependencies (PyGObject, GStreamer) are provided by the
+distro; everything else is declared in `pyproject.toml`.
 
 ## Layout
 
@@ -24,11 +40,10 @@ the distro; the remaining dependencies are in `pyproject.toml`.
 
 | Path | Description |
 | --- | --- |
-| `evo_visualizer/` | Core visualizer package: population/genome management, ecosystems, heredity, reactors, renderer, 3D scenes, heatmaps, folder visualizer. |
+| `evo_visualizer/` | Core visualizer package: population/genome management, ecosystems, heredity, reactors, renderer, 3D scenes, heatmaps, folder visualizer, plus the GPU/evolution subsystems (`gpu_pool.py`, `gpu_compute.py`, `gpu_fitness.py`, `gpu_primitives.py`, `perf.py`, `multi_pass.py`, `multi_species.py`, `advanced.py`, `camera.py`, `shader_graph.py`). |
 | `evo_renderer/` | Renderer support: audio analyzer, evolution memory, gene/mutation databases (`mutations.db`), visual-behaviour genomes. |
 | `evo/` | Modular shader system: `modules/` (boids, slime mold, physarum, fluid feedback, wave equation, cellular automata, etc.), `fields/`, `feedback/`, `colour/`, `post/` GLSL libraries and a modular genome/factory (`modular_genome.py`, `modular_shader_factory.py`, `pipeline_genome.py`). |
 | `evo_bio/` | Biological/evolutionary extensions: cultural evolution, gene-usage tracking, music pressure, Pareto fronts, visual behaviours. |
-| `evo_*.py` (top level) | Standalone experiment/feature scripts: `evo_advanced.py`, `evo_camera.py`, `evo_multi_pass.py`, `evo_multi_species.py`, `evo_performance.py`, `evo_perf.py`, `evo_shader_graph.py` (dynamic shader invention), `evo_gpu_compute.py`, `evo_gpu_fitness.py`, `evo_gpu_pool.py` (GPU fitness kernels and memory pooling). |
 | `engine/` | Supporting engine: audio, compiler, GL, IR, parser, runtime, systems. |
 
 ### Other
@@ -48,3 +63,8 @@ the distro; the remaining dependencies are in `pyproject.toml`.
 - Test: `pytest` (configured in `pyproject.toml`).
 - Build/install: `pip install -e .` — GLSL/GLSL-adjacent assets are included
   via `package-data` and `MANIFEST.in`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). See the
+[LICENSE](LICENSE) file for the full text.

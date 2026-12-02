@@ -3,10 +3,46 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "brain"
+name = "linamp"
 version = "0.1.0"
-description = "Brain package for multi-agent evolution"
-requires-python = ">=3.14"
+description = "LinAmp — GTK4 music player with evolutionary shader visualizer"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+    { name = "shadowyfigure", email = "shadowyfigure@users.noreply.github.com" },
+]
+dependencies = [
+    "requests",
+    "pillow",
+    "mutagen",
+    "numpy",
+    "defusedxml",
+    "PyOpenGL",
+]
+# PyGObject (gi) and GStreamer are system packages and cannot be
+# expressed as pip dependencies; they must be installed via the distro.
+
+[project.scripts]
+linamp = "linamp:main"
+
+[tool.setuptools]
+py-modules = [
+    "linamp",
+    "metadata_fixer",
+]
 
 [tool.setuptools.packages.find]
-include = ["brain*"]
+include = ["evo*", "engine*", "linamp_app*", "linamp_data*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+evo_visualizer = ["**/*.glsl", "**/*.vert", "**/*.frag"]
+evo = ["**/*.glsl", "**/*.vert", "**/*.frag"]
+evo_bio = ["**/*.glsl", "**/*.vert", "**/*.frag"]
+evo_renderer = ["**/*.glsl", "**/*.vert", "**/*.frag"]
+linamp_app = ["**/*.css", "**/*.json", "**/*.png"]
+linamp_data = ["**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
