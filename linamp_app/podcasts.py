@@ -27,6 +27,8 @@ from .core import (
 )
 from .models import PodcastEpisode, PodcastFeed
 
+log = logging.getLogger(__name__)
+
 
 def _validate_url(url: str) -> bool:
     """Lightweight feed-URL check for UI validation (scheme + netloc)."""
@@ -98,8 +100,7 @@ def parse_rss_feed(feed_url: str, content: str) -> PodcastFeed:
     try:
         root = DefusedET.fromstring(content)
     except ET.ParseError as e:
-        logger = logging.getLogger(__name__)
-        logger.warning("Failed to parse RSS feed from %s: %s", feed_url, e)
+        log.warning("Failed to parse RSS feed from %s: %s", feed_url, e)
         try:
             content = content.removeprefix("\ufeff")
             content = re.sub(
@@ -109,7 +110,7 @@ def parse_rss_feed(feed_url: str, content: str) -> PodcastFeed:
             )
             root = DefusedET.fromstring(content)
         except (ET.ParseError, re.error) as cleanup_e:
-            logger.error("Failed to recover RSS feed parsing: %s", cleanup_e)
+            log.error("Failed to recover RSS feed parsing: %s", cleanup_e)
             raise ValueError(f"Invalid RSS feed content from {feed_url}: {e}") from e
     root_name = _local_xml_name(root.tag).lower()
     if root_name == "rss":
@@ -448,21 +449,20 @@ def fetch_feed_content(feed_url: str, timeout: float = 15.0) -> str:
     responsible for distinguishing the failure modes; the empty return is
     intentional so callers can treat "no content" uniformly.
     """
-    logger = logging.getLogger(__name__)
     if not _validate_url_dns(feed_url):
-        logger.warning("Feed fetch blocked by DNS validation: %s", feed_url)
+        log.warning("Feed fetch blocked by DNS validation: %s", feed_url)
         return ""
     if not REQUESTS_AVAILABLE:
-        logger.warning("Feed fetch unavailable: requests not installed")
+        log.warning("Feed fetch unavailable: requests not installed")
         return ""
     try:
         resp = _safe_http_get(feed_url, timeout=timeout, stream=True)
         try:
             if resp is None:
-                logger.warning("Feed fetch returned no response: %s", feed_url)
+                log.warning("Feed fetch returned no response: %s", feed_url)
                 return ""
             if resp.status_code != 200:
-                logger.warning(
+                log.warning(
                     "Feed fetch HTTP %s for %s",
                     resp.status_code,
                     feed_url,
@@ -478,7 +478,7 @@ def fetch_feed_content(feed_url: str, timeout: float = 15.0) -> str:
                 "application/xml",
                 "text/plain",
             ):
-                logger.warning(
+                log.warning(
                     "Feed fetch from %s returned non-XML Content-Type %r",
                     feed_url,
                     content_type,
@@ -488,7 +488,7 @@ def fetch_feed_content(feed_url: str, timeout: float = 15.0) -> str:
             for chunk in resp.iter_content(chunk_size=8192):
                 total += len(chunk)
                 if total > MAX_FEED_CONTENT_SIZE:
-                    logger.warning("Feed fetch from %s exceeded size limit", feed_url)
+                    log.warning("Feed fetch from %s exceeded size limit", feed_url)
                     return ""
                 chunks.append(chunk)
             return b"".join(chunks).decode("utf-8", errors="replace")
@@ -496,7 +496,7 @@ def fetch_feed_content(feed_url: str, timeout: float = 15.0) -> str:
             if resp is not None:
                 resp.close()
     except Exception as exc:
-        logger.warning("Feed fetch failed for %s: %s", feed_url, exc)
+        log.warning("Feed fetch failed for %s: %s", feed_url, exc)
         return ""
 
 
@@ -524,7 +524,9 @@ def load_podcasts() -> list[PodcastFeed]:
     try:
         with open(_get_podcasts_file(), encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError (a
+        # non-UTF8 index must not crash startup).
         return []
     if not isinstance(data, list):
         return []
@@ -536,6 +538,20 @@ def load_podcasts() -> list[PodcastFeed]:
             feeds.append(PodcastFeed.from_dict(feed_data))
         except (TypeError, ValueError, AttributeError, OverflowError):
             continue
+    # The index no longer embeds episodes; hydrate each feed from its
+    # per-feed file (load_feed_episodes falls back to legacy embedded
+    # episodes for indexes written by older versions). With many
+    # subscriptions this is one file read+parse per feed, so run them on a
+    # thread pool instead of serially on the caller (UI) thread.
+    if feeds:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(
+            max_workers=min(8, len(feeds))
+        ) as pool:
+            hydrated = list(pool.map(load_feed_episodes, [f.feed_id for f in feeds]))
+        for feed, episodes in zip(feeds, hydrated, strict=True):
+            feed.episodes = episodes
     recovery_attempted = False
     recovery_succeeded = False
     if _get_podcast_state_journal().exists():
@@ -578,7 +594,7 @@ def load_podcasts() -> list[PodcastFeed]:
                         # write).  Reconstruct it so the episodes are not
                         # silently lost; the reconstructed feed will lack
                         # metadata, which is logged below.
-                        logging.getLogger(__name__).warning(
+                        log.warning(
                             "Podcast recovery: feed %s missing from index; "
                             "reconstructing from authoritative episode file",
                             j_feed_id,
@@ -588,7 +604,7 @@ def load_podcasts() -> list[PodcastFeed]:
                         )
                     recovery_succeeded = _save_podcasts_legacy(feeds)
         if recovery_attempted and not recovery_succeeded:
-            logging.getLogger(__name__).warning(
+            log.warning(
                 "Podcast recovery journal retained: could not persist "
                 "recovered state; will retry on next start"
             )
@@ -600,10 +616,25 @@ def load_podcasts() -> list[PodcastFeed]:
     return feeds
 
 
+def _feed_index_dict(feed: PodcastFeed) -> dict:
+    """Serialize a feed for the index file without its episodes.
+
+    Episodes are authoritative in per-feed files
+    (``podcast_episodes/<feed_id>.json``); embedding them in the index
+    duplicated every episode on each save.  ``_embedded_episodes`` still
+    reads legacy indexes that do carry inline episodes.
+    """
+    data = feed.to_dict()
+    data.pop("episodes", None)
+    return data
+
+
 def save_podcasts(feeds: list[PodcastFeed]) -> bool:
     """Save all podcast feeds to storage."""
     try:
-        return _atomic_write_json(_get_podcasts_file(), [feed.to_dict() for feed in feeds])
+        return _atomic_write_json(
+            _get_podcasts_file(), [_feed_index_dict(feed) for feed in feeds]
+        )
     except Exception:
         return False
 
@@ -661,7 +692,7 @@ def load_feed_episodes(feed_id: str) -> list[PodcastEpisode]:
             except (TypeError, ValueError, AttributeError, OverflowError):
                 continue
         return episodes
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         pass
     return []
 
@@ -754,11 +785,11 @@ def _save_podcast_state_locked(
         return False
     try:
         ep_data = [ep.to_dict() for ep in episodes]
-        feed_data = [feed.to_dict() for feed in feeds]
+        feed_data = [_feed_index_dict(feed) for feed in feeds]
     except (AttributeError, TypeError):
         return False
     if not feed_data and _podcast_index_is_populated():
-        logging.getLogger(__name__).error(
+        log.error(
             "Refusing to persist an empty podcast index for %s: on-disk index "
             "still holds subscriptions (suspected caller bug)",
             feed_id,
@@ -802,12 +833,12 @@ def remove_podcast_feed(feed_id: str, sync_tokens: list | None = None) -> bool:
         except FileNotFoundError:
             data = []
         except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-            logging.getLogger(__name__).error(
+            log.error(
                 "Refusing to remove feed %s: podcast index unreadable", feed_id
             )
             return False
         if not isinstance(data, list):
-            logging.getLogger(__name__).error(
+            log.error(
                 "Refusing to remove feed %s: podcast index is not a list", feed_id
             )
             return False

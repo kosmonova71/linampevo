@@ -32,7 +32,7 @@ class CoverArtWidget(Gtk.Box):
         self.player = player
         self.size = size
         self.current_cover_path = None
-        self.loading = False
+        self._load_gen = 0
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="CoverArtWidget")
         self.set_size_request(size, size)
         self.set_halign(Gtk.Align.CENTER)
@@ -48,61 +48,119 @@ class CoverArtWidget(Gtk.Box):
     def show_placeholder(self) -> None:
         self.image.set_from_icon_name("folder-music")
         self.image.set_pixel_size(self.size // 2)
-        self.loading = False
 
-    def _create_texture_from_bytes(self, bytes_data: bytes) -> Gdk.Texture | None:
-        """Create a Gdk.Texture from raw image bytes, scaled to self.size."""
-        loader = GdkPixbuf.PixbufLoader()
-        loader.write(bytes_data)
-        loader.close()
-        pixbuf = loader.get_pixbuf()
-        if not pixbuf:
+    def _texture_from_pixbuf(self, pixbuf) -> Gdk.Texture | None:
+        """Upload a pixbuf as a texture, avoiding a PNG encode roundtrip."""
+        try:
+            return Gdk.Texture.new_for_pixbuf(pixbuf)
+        except (AttributeError, TypeError, GLib.Error):
             return None
-        width = pixbuf.get_width()
-        height = pixbuf.get_height()
-        if width > height:
-            scale = self.size / width
-        else:
-            scale = self.size / height
-        new_width = int(width * scale)
-        new_height = int(height * scale)
-        scaled = pixbuf.scale_simple(new_width, new_height, GdkPixbuf.InterpType.BILINEAR)
-        data = scaled.save_to_bufferv("png", [], [])
-        if not data:
-            return None
-        return Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+
+    @staticmethod
+    def _decode_cover_pixbuf(path, bytes_data, audio_path, target):
+        """Decode cover art to a GdkPixbuf off the GTK thread.
+
+        Returns ``("path", path, pixbuf_or_None)`` for file art,
+        ``("bytes", audio_path, pixbuf)`` for embedded art, or ``None``.
+        Must not touch widgets — it runs on the executor.
+        """
+        if path and os.path.exists(path):
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), target, target)
+            except GLib.Error:
+                pixbuf = None
+            if pixbuf is not None:
+                return ("path", str(path), pixbuf)
+            return ("path_only", str(path), None)
+        if bytes_data:
+            try:
+                loader = GdkPixbuf.PixbufLoader()
+                loader.write(bytes_data)
+                loader.close()
+                pixbuf = loader.get_pixbuf()
+            except GLib.Error:
+                return None
+            if pixbuf is not None:
+                width = pixbuf.get_width()
+                height = pixbuf.get_height()
+                scale = target / max(width, height)
+                if scale < 1.0:
+                    pixbuf = pixbuf.scale_simple(
+                        max(1, int(width * scale)),
+                        max(1, int(height * scale)),
+                        GdkPixbuf.InterpType.BILINEAR,
+                    )
+                return ("bytes", audio_path, pixbuf)
+        return None
+
+    def _submit_cover_decode(self, path, bytes_data, audio_path):
+        """Queue a decode and apply the result on the GTK thread."""
+        self._load_gen += 1
+        gen = self._load_gen
+        target = self.size * max(1, self.get_scale_factor())
+        executor = self.executor
+        try:
+            if executor is None:
+                raise RuntimeError("executor shut down")
+            future = executor.submit(
+                self._decode_cover_pixbuf, path, bytes_data, audio_path, target
+            )
+        except RuntimeError:
+            result = self._decode_cover_pixbuf(path, bytes_data, audio_path, target)
+            self._apply_cover_result(gen, result)
+            return
+        future.add_done_callback(
+            lambda f: GLib.idle_add(self._finish_cover_load, gen, f)
+        )
+
+    def _finish_cover_load(self, gen, future):
+        try:
+            result = future.result()
+        except Exception:
+            result = None
+        self._apply_cover_result(gen, result)
+        return False
+
+    def _apply_cover_result(self, gen, result) -> None:
+        if gen != self._load_gen:
+            return
+        texture = None
+        key = None
+        if result is not None:
+            kind, key, pixbuf = result
+            if kind == "path_only":
+                try:
+                    texture = Gdk.Texture.new_from_filename(key)
+                except GLib.GError:
+                    texture = None
+            elif pixbuf is not None:
+                texture = self._texture_from_pixbuf(pixbuf)
+                if texture is None:
+                    # Fallback for GTK builds without Texture.new_for_pixbuf.
+                    try:
+                        ok, data = pixbuf.save_to_bufferv("png", [], [])
+                    except GLib.Error:
+                        ok, data = False, None
+                    if ok and data:
+                        texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+        if texture is None or key is None:
+            self.show_placeholder()
+            return
+        self.image.set_from_paintable(texture)
+        self.image.set_size_request(self.size, self.size)
+        self.image.set_halign(Gtk.Align.FILL)
+        self.image.set_valign(Gtk.Align.FILL)
+        self.current_cover_path = key
 
     def load_cover(self, cover_art: CoverArt | None, audio_path: str = "") -> None:
         if not cover_art:
             self.show_placeholder()
             return
-        if cover_art.path and os.path.exists(cover_art.path):
-            try:
-                texture = Gdk.Texture.new_from_filename(cover_art.path)
-                self.image.set_from_paintable(texture)
-                self.image.set_size_request(self.size, self.size)
-                self.image.set_halign(Gtk.Align.FILL)
-                self.image.set_valign(Gtk.Align.FILL)
-                self.current_cover_path = cover_art.path
-            except GLib.GError:
-                if cover_art.bytes_data:
-                    texture = self._create_texture_from_bytes(cover_art.bytes_data)
-                    if texture:
-                        self.image.set_from_paintable(texture)
-                        self.current_cover_path = audio_path
-                    else:
-                        self.show_placeholder()
-                else:
-                    self.show_placeholder()
-        elif cover_art.bytes_data:
-            texture = self._create_texture_from_bytes(cover_art.bytes_data)
-            if texture:
-                self.image.set_from_paintable(texture)
-                self.current_cover_path = audio_path
-            else:
-                self.show_placeholder()
-        else:
-            self.show_placeholder()
+        self._submit_cover_decode(
+            getattr(cover_art, "path", "") or "",
+            getattr(cover_art, "bytes_data", None),
+            audio_path,
+        )
 
     def update_settings(self) -> None:
         settings = self.player.settings
@@ -137,18 +195,15 @@ class CoverArtWidget(Gtk.Box):
         if not cover_path or not os.path.exists(cover_path):
             self.show_placeholder()
             return
-        texture = Gdk.Texture.new_from_filename(str(cover_path))
-        self.image.set_from_paintable(texture)
-        self.image.set_size_request(self.size, self.size)
-        self.image.set_halign(Gtk.Align.FILL)
-        self.image.set_valign(Gtk.Align.FILL)
-        self.current_cover_path = str(cover_path)
+        self._submit_cover_decode(str(cover_path), None, str(cover_path))
 
     def clear(self) -> None:
+        self._load_gen += 1  # drop results from in-flight decodes
         self.current_cover_path = None
         self.show_placeholder()
 
     def cleanup(self) -> None:
+        self._load_gen += 1  # drop results from in-flight decodes
         if hasattr(self, "executor") and self.executor:
             if not getattr(self.executor, "_shutdown", False):
                 self.executor.shutdown(wait=False, cancel_futures=True)

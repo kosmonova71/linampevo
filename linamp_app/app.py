@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import ctypes
+import logging
 import os
 import sys
 
-from .constants import THEME_CSS_FILE
-from .deps import Gdk, Gio, GLib, Gst, Gtk
+from .deps import Gio, GLib, Gst, Gtk
 from .window import WinampWindow
 
 
 class LinAmpApp(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="org.example.linamp.xmms")
+        super().__init__(application_id="io.github.kosmonova71.linamp")
         self.win = None
+        self._install_log_filters()
         Gst.init(None)
+        self._warm_up_font_metrics()
         settings = Gtk.Settings.get_default()
         if settings:
             scheme = getattr(Gtk, "InterfaceColorScheme", None)
@@ -23,24 +26,72 @@ class LinAmpApp(Gtk.Application):
             elif settings.find_property("gtk-application-prefer-dark-theme"):
                 settings.set_property("gtk-application-prefer-dark-theme", True)
 
+    @staticmethod
+    def _install_log_filters():
+        """Silence known-benign GTK warnings emitted during early layout.
+
+        GtkImage can report an uninitialized baseline (INT_MIN) when it is
+        measured while Pango font metrics are still initializing; GTK then
+        warns that the baseline is outside the widget's size. This is a
+        cosmetic GTK4 quirk, not an app bug. GTK4 logs through structured
+        logging, which bypasses ``GLib.log_set_handler``, so a log writer
+        is used instead; it runs before any widgets exist.
+        """
+
+        def writer(log_level, fields, n_fields, user_data):
+            domain = message = None
+            for field in fields:
+                try:
+                    if field.key == "GLIB_DOMAIN":
+                        domain = ctypes.string_at(field.value).decode(
+                            "utf-8", "replace"
+                        )
+                    elif field.key == "MESSAGE":
+                        message = ctypes.string_at(field.value).decode(
+                            "utf-8", "replace"
+                        )
+                except Exception:
+                    continue
+            if (
+                domain == "Gtk"
+                and message
+                and "reported baselines" in message
+                and "GtkImage" in message
+            ):
+                return GLib.LogWriterOutput.HANDLED
+            # A custom writer replaces the default chain entirely;
+            # UNHANDLED would silently drop the message, so forward
+            # everything else to the real default writer.
+            return GLib.log_writer_default(log_level, fields, n_fields)
+
+        GLib.log_set_writer_func(writer, None)
+
+    @staticmethod
+    def _warm_up_font_metrics():
+        """Force Pango/fontconfig init before widgets are measured.
+
+        GtkImage computes its baseline alignment from Pango font metrics at
+        first measure; if fontconfig is still initializing, the metrics can
+        come back zeroed and GTK logs spurious "reported baselines" warnings.
+        """
+        try:
+            from .deps import Pango
+
+            font_map = Pango.font_map_get_default()
+            if font_map is None:
+                return
+            context = Pango.FontMap.create_context(font_map)
+            context.get_metrics(None, None)
+        except Exception:
+            pass
+
     def do_activate(self):
         if not self.win:
             self.win = WinampWindow(application=self, title="LinAmp")
             self.win.present()
-            self.win.set_visible(True)
             self.win.grab_focus()
-            GLib.timeout_add(500, self.apply_dark_theme_css)
         else:
             self.win.present()
-
-    def apply_dark_theme_css(self):
-        css_file = str(THEME_CSS_FILE)
-        css_provider = Gtk.CssProvider()
-        css_provider.load_from_path(css_file)
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
-        )
-        return False
 
     def do_shutdown(self):
         if hasattr(self, "win") and self.win is not None:
@@ -54,10 +105,11 @@ class LinAmpApp(Gtk.Application):
         resize_action.connect("activate", self.on_resize_to_cover_art)
         self.add_action(resize_action)
         self.set_accels_for_action("app.resize_to_cover_art", ["<Control>r"])
-        if len(sys.argv) > 1:
+        args = [a for a in sys.argv[1:] if not a.startswith("-")]
+        if args:
             if not self.win:
                 self.win = WinampWindow(application=self, title="LinAmp")
-            self.win.add_to_playlist(sys.argv[1:])
+            self.win.add_to_playlist(args)
             if self.win.playlist:
                 self.win.cleanup_invalid_tracks()
                 if self.win.playlist:
@@ -94,93 +146,111 @@ class LinAmpApp(Gtk.Application):
         menu.append_submenu("File", file_menu)
         self.set_menubar(menu)
 
-    def on_open(self, action, param):
-        dialog = Gtk.FileChooserNative.new(
-            title="Open Audio File", parent=self.win, action=Gtk.FileChooserAction.OPEN
-        )
+    @staticmethod
+    def _audio_filters() -> Gio.ListStore:
         audio_filter = Gtk.FileFilter()
         audio_filter.set_name("Audio files")
         audio_filter.add_mime_type("audio/*")
-        dialog.add_filter(audio_filter)
-        dialog.connect("response", self.on_file_chooser_response)
-        dialog.set_visible(True)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(audio_filter)
+        return filters
+
+    def on_open(self, action, param):
+        dialog = Gtk.FileDialog(title="Open Audio File")
+        dialog.set_modal(True)
+        dialog.set_filters(self._audio_filters())
+        dialog.open(self.win, None, self._on_open_file_selected)
+
+    def _on_open_file_selected(self, dialog, result):
+        try:
+            file = dialog.open_finish(result)
+        except GLib.GError:
+            return
+        file_path = file.get_path() if file else None
+        if file_path:
+            self._reset_playlist()
+            self._handle_playlist_addition(file_path, is_folder=False)
 
     def on_add_to_playlist(self, action, param):
-        dialog = Gtk.FileChooserNative.new(
-            title="Add to Playlist",
-            parent=self.win,
-            action=Gtk.FileChooserAction.OPEN,
-            select_multiple=True,
-        )
-        audio_filter = Gtk.FileFilter()
-        audio_filter.set_name("Audio files")
-        audio_filter.add_mime_type("audio/*")
-        dialog.add_filter(audio_filter)
-        dialog.connect("response", self.on_add_to_playlist_response)
-        dialog.set_visible(True)
+        dialog = Gtk.FileDialog(title="Add to Playlist")
+        dialog.set_modal(True)
+        dialog.set_filters(self._audio_filters())
+        dialog.open_multiple(self.win, None, self._on_add_files_selected)
+
+    def _on_add_files_selected(self, dialog, result):
+        try:
+            files = dialog.open_multiple_finish(result)
+        except GLib.GError:
+            return
+        paths = []
+        for file in files:
+            file_path = file.get_path()
+            if file_path and os.path.isfile(file_path):
+                paths.append(file_path)
+        if paths:
+            was_empty = not self.win.playlist
+            # One batched call: add_to_playlist rebuilds its dedup set per
+            # invocation, so per-file calls are O(n²) on large selections.
+            self.win.add_to_playlist(paths)
+            if was_empty and self.win.playlist:
+                self.win.play_track(0)
 
     def on_open_folder(self, action, param):
-        dialog = Gtk.FileChooserNative.new(
-            title="Open Music Folder", parent=self.win, action=Gtk.FileChooserAction.SELECT_FOLDER
-        )
-        dialog.connect("response", self.on_folder_chooser_response)
-        dialog.set_visible(True)
+        dialog = Gtk.FileDialog(title="Open Music Folder")
+        dialog.set_modal(True)
+        dialog.select_folder(self.win, None, self._on_open_folder_selected)
+
+    def _on_open_folder_selected(self, dialog, result):
+        try:
+            folder = dialog.select_folder_finish(result)
+        except GLib.GError:
+            return
+        folder_path = folder.get_path() if folder else None
+        if folder_path:
+            self._reset_playlist()
+            self._handle_playlist_addition(folder_path, is_folder=True)
 
     def on_add_folder_to_playlist(self, action, param):
-        dialog = Gtk.FileChooserNative.new(
-            title="Add Music Folder to Playlist",
-            parent=self.win,
-            action=Gtk.FileChooserAction.SELECT_FOLDER,
-        )
-        dialog.connect("response", self.on_add_folder_to_playlist_response)
-        dialog.set_visible(True)
+        dialog = Gtk.FileDialog(title="Add Music Folder to Playlist")
+        dialog.set_modal(True)
+        dialog.select_folder(self.win, None, self._on_add_folder_selected)
 
-    def on_file_chooser_response(self, dialog, response):
-        if response == Gtk.ResponseType.OK:
-            file = dialog.get_property("file")
-            if file:
-                self.win.playlist.clear()
-                self.win._invalidate_playlist_index()
-                if hasattr(self.win, "playlist_tab"):
-                    store = self.win.playlist_tab.playlist_store
-                    while store.get_n_items() > 0:
-                        store.remove(0)
-                self._handle_playlist_addition(file.get_path(), is_folder=False)
-                self.win.play_track(0)
-        dialog.destroy()
+    def _on_add_folder_selected(self, dialog, result):
+        try:
+            folder = dialog.select_folder_finish(result)
+        except GLib.GError:
+            return
+        folder_path = folder.get_path() if folder else None
+        if folder_path:
+            self._handle_playlist_addition(folder_path, is_folder=True)
 
-    def on_add_to_playlist_response(self, dialog, response):
-        if response == Gtk.ResponseType.OK:
-            files = dialog.get_files()
-            if files:
-                for file in files:
-                    file_path = file.get_path()
-                    if file_path and os.path.isfile(file_path):
-                        self.win.add_to_playlist([file_path])
-                self.win.play_track(0)
-        dialog.destroy()
-
-    def on_folder_chooser_response(self, dialog, response):
-        if response == Gtk.ResponseType.OK:
-            folder = dialog.get_file()
-            if folder:
-                folder_path = folder.get_path()
-                if folder_path:
-                    self.win.playlist.clear()
-                    self.win._invalidate_playlist_index()
-                    if hasattr(self.win, "playlist_tab"):
-                        store = self.win.playlist_tab.playlist_store
-                        while store.get_n_items() > 0:
-                            store.remove(0)
-                    self._handle_playlist_addition(folder_path, is_folder=True)
-        dialog.destroy()
-
-    def on_add_folder_to_playlist_response(self, dialog, response):
-        if response == Gtk.ResponseType.OK:
-            folder = dialog.get_file()
-            if folder:
-                self._handle_playlist_addition(folder.get_path(), is_folder=True)
-        dialog.destroy()
+    def _reset_playlist(self):
+        win = self.win
+        # "Open" replaces the queue and playback: stop the current track so
+        # an async folder scan doesn't leave the old song playing over the
+        # new queue (and so the scan-complete autoplay gate can fire).
+        stop = getattr(win, "on_stop", None)
+        if callable(stop):
+            try:
+                stop(None)
+            except Exception:
+                pass
+        # A smart-playlist view is transient: restore the backing playlist
+        # before clearing, otherwise new adds would land in the view while
+        # _smart_backup (what save_playlist persists) kept the old tracks.
+        if getattr(win, "_smart_backup", None) is not None:
+            clear_smart = getattr(win, "clear_smart_playlist", None)
+            if clear_smart is not None:
+                clear_smart()
+        win.playlist.clear()
+        win.current_track = -1
+        win.shuffled_indices = []
+        win._invalidate_playlist_index()
+        if hasattr(win, "playlist_tab"):
+            win.playlist_tab.selection_model.set_selected(Gtk.INVALID_LIST_POSITION)
+            store = win.playlist_tab.playlist_store
+            store.splice(0, store.get_n_items(), [])
+            win.playlist_tab.update_statistics()
 
     def _handle_playlist_addition(self, file_path, is_folder=False):
         if not file_path or not hasattr(self, "win") or not self.win:
@@ -203,6 +273,10 @@ class LinAmpApp(Gtk.Application):
             self.win.resize_to_cover_art()
 
 
-def main() -> None:
+def main() -> int:
+    level = getattr(logging, os.environ.get("LINAMP_LOG_LEVEL", "INFO").upper(), logging.INFO)
+    logging.basicConfig(
+        level=level, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
     app = LinAmpApp()
-    app.run(sys.argv)
+    return app.run(sys.argv)

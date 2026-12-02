@@ -28,6 +28,16 @@ def _safe_str(value: Any) -> str:
     return str(value) if value is not None else ""
 
 
+def _safe_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if value is None:
+        return default
+    return bool(value)
+
+
 @dataclass
 class PodcastEpisode:
     guid: str = ""
@@ -64,7 +74,7 @@ class PodcastEpisode:
             raise TypeError("Podcast episode data must be a dictionary")
         known_fields = cls.__dataclass_fields__.keys()
         filtered = {k: v for k, v in data.items() if k in known_fields}
-        episode = cls(
+        return cls(
             guid=_safe_str(filtered.get("guid", "")),
             title=_safe_str(filtered.get("title", "")),
             description=_safe_str(filtered.get("description", "")),
@@ -72,11 +82,10 @@ class PodcastEpisode:
             duration=_safe_int(filtered.get("duration", 0)),
             audio_url=_safe_str(filtered.get("audio_url", "")),
             artwork_url=_safe_str(filtered.get("artwork_url", "")),
-            played=bool(filtered.get("played", False)),
+            played=_safe_bool(filtered.get("played", False)),
             position=_safe_float(filtered.get("position", 0.0)),
             downloaded_path=_safe_str(filtered.get("downloaded_path", "")),
         )
-        return episode
 
 
 @dataclass

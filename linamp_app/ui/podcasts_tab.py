@@ -5,16 +5,14 @@ import logging
 import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 from urllib.error import URLError
 
-import gi
-
-gi.require_version("Gdk", "4.0")
-gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gtk, Pango  # noqa: E402,I001
-
-from ..podcasts import (  # noqa: E402
+from .. import _create_labeled_icon_button, _create_modal_form
+from ..deps import GLib, Gtk, Pango
+from ..podcasts import (
     PodcastFeed,
+    _validate_url,
     fetch_podcast_artwork,
     load_feed_episodes,
     load_podcasts,
@@ -22,9 +20,9 @@ from ..podcasts import (  # noqa: E402
     save_feed_episodes,
     save_podcast_state,
     sync_feed,
-    _validate_url,
 )
-from .. import _create_labeled_icon_button, _create_modal_form  # noqa: E402
+
+log = logging.getLogger(__name__)
 
 
 def _linamp_attr(name: str, default):
@@ -50,6 +48,8 @@ class PodcastsTab(Gtk.Box):
         self.selected_feed = None
         self.episodes = []
         self._filtered_episodes = []
+        self._feed_subtitles: list[str] = []
+        self._episode_filter_timer_id = 0
         self.sync_threads = {}
         self._feed_sync_tokens: dict[str, int] = {}
         self._feed_sync_lock = threading.Lock()
@@ -113,7 +113,7 @@ class PodcastsTab(Gtk.Box):
         sync_selected_btn.connect("clicked", self.on_sync_selected)
         toolbar.append(sync_selected_btn)
         sync_all_btn = _create_labeled_icon_button(
-            "Sync All", "emblem-synchronizing-symbolic"
+            "Sync All", "view-refresh-symbolic"
         )
         sync_all_btn.connect("clicked", self.on_sync_all)
         toolbar.append(sync_all_btn)
@@ -188,29 +188,44 @@ class PodcastsTab(Gtk.Box):
         episode_toolbar.set_margin_top(6)
         right_box.append(episode_toolbar)
         mark_played_btn = _create_labeled_icon_button(
-            "Mark Played", "emblem-ok-symbolic"
+            "Mark Played", "object-select-symbolic"
         )
         mark_played_btn.connect("clicked", self.on_mark_played)
         episode_toolbar.append(mark_played_btn)
         mark_unplayed_btn = _create_labeled_icon_button(
-            "Mark Unplayed", "emblem-default-symbolic"
+            "Mark Unplayed", "edit-clear-symbolic"
         )
         mark_unplayed_btn.connect("clicked", self.on_mark_unplayed)
         episode_toolbar.append(mark_unplayed_btn)
 
     def _on_feed_factory_setup(self, factory, list_item):
-        label = Gtk.Label()
-        label.set_halign(Gtk.Align.START)
-        label.set_margin_start(6)
-        label.set_margin_end(6)
-        label.set_margin_top(3)
-        label.set_margin_bottom(3)
-        list_item.set_child(label)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        title_label = Gtk.Label(label="")
+        title_label.add_css_class("podcast-feed-title")
+        title_label.set_halign(Gtk.Align.START)
+        title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(title_label)
+        sub_label = Gtk.Label(label="")
+        sub_label.add_css_class("podcast-feed-sub")
+        sub_label.set_halign(Gtk.Align.START)
+        box.append(sub_label)
+        list_item.set_child(box)
 
     def _on_feed_factory_bind(self, factory, list_item):
-        label = list_item.get_child()
-        string_obj = list_item.get_item()
-        label.set_text(string_obj.get_string())
+        box = list_item.get_child()
+        pos = list_item.get_position()
+        if box is None or pos is None or pos < 0 or pos >= len(self.feeds):
+            return
+        title_label = box.get_first_child()
+        sub_label = title_label.get_next_sibling() if title_label else None
+        if title_label is not None:
+            title_label.set_text(self.feeds[pos].title)
+        if sub_label is not None and pos < len(self._feed_subtitles):
+            sub_label.set_text(self._feed_subtitles[pos])
 
     def _on_episode_factory_setup(self, factory, list_item):
         box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -219,7 +234,7 @@ class PodcastsTab(Gtk.Box):
         box.set_margin_top(3)
         box.set_margin_bottom(3)
         played_indicator = Gtk.Image()
-        played_indicator.set_from_icon_name("emblem-ok-symbolic")
+        played_indicator.set_from_icon_name("object-select-symbolic")
         played_indicator.set_pixel_size(12)
         played_indicator.set_visible(False)
         box.append(played_indicator)
@@ -228,6 +243,10 @@ class PodcastsTab(Gtk.Box):
         label.set_hexpand(True)
         label.set_ellipsize(Pango.EllipsizeMode.END)
         box.append(label)
+        date_label = Gtk.Label()
+        date_label.add_css_class("episode-date")
+        date_label.set_halign(Gtk.Align.END)
+        box.append(date_label)
         duration_label = Gtk.Label()
         duration_label.add_css_class("dim-label")
         box.append(duration_label)
@@ -235,16 +254,30 @@ class PodcastsTab(Gtk.Box):
 
     def _on_episode_factory_bind(self, factory, list_item):
         box = list_item.get_child()
-        string_obj = list_item.get_item()
-        parts = string_obj.get_string().rsplit("|", 2)
-        if len(parts) == 3:
-            title, duration, played = parts[0], parts[1], parts[2] == "True"
-            played_indicator = box.get_first_child()
-            played_indicator.set_visible(played)
-            label = played_indicator.get_next_sibling()
-            label.set_text(title)
-            duration_label = label.get_next_sibling()
-            duration_label.set_text(duration)
+        # Rows map 1:1 onto _filtered_episodes, so bind by position instead
+        # of parsing the display string — titles may contain "|".
+        pos = list_item.get_position()
+        if (
+            box is None
+            or pos is None
+            or pos < 0
+            or pos >= len(self._filtered_episodes)
+        ):
+            return
+        episode = self._filtered_episodes[pos]
+        played_indicator = box.get_first_child()
+        if played_indicator is None:
+            return
+        played_indicator.set_visible(bool(episode.played))
+        label = played_indicator.get_next_sibling()
+        if label is not None:
+            label.set_text(episode.title or "")
+        date_label = label.get_next_sibling() if label is not None else None
+        if date_label is not None:
+            date_label.set_text(self._format_episode_date(episode.pub_date))
+        duration_label = date_label.get_next_sibling() if date_label is not None else None
+        if duration_label is not None:
+            duration_label.set_text(self._format_duration(episode.duration))
 
     def _populate_feeds(self):
         # Preserve the current selection across the store rebuild by feed_id.
@@ -254,8 +287,20 @@ class PodcastsTab(Gtk.Box):
         saved_feed_id = getattr(self.selected_feed, "feed_id", "")
 
         self.feed_store.splice(0, self.feed_store.get_n_items())
+        self._feed_subtitles = []
         for feed in self.feeds:
             self.feed_store.append(feed.title)
+            total = len(feed.episodes)
+            unplayed = sum(1 for ep in feed.episodes if not ep.played)
+            if total:
+                sub = f"{total} episode{'s' if total != 1 else ''}"
+                if unplayed:
+                    sub += f" • {unplayed} unplayed"
+            else:
+                sub = "No episodes yet"
+            if feed.author:
+                sub += f" • {feed.author}"
+            self._feed_subtitles.append(sub)
 
         # Restore selection to the same feed (by feed_id), or default to 0.
         new_selected = 0
@@ -278,12 +323,21 @@ class PodcastsTab(Gtk.Box):
                 != self.feeds[new_selected].feed_id
             ):
                 self.selected_feed = self.feeds[new_selected]
-                self.episodes = load_feed_episodes(self.selected_feed.feed_id)
+                self.episodes = self._episodes_for_feed(self.selected_feed)
                 self._populate_episodes()
         elif not self.feeds:
             self.selected_feed = None
             self.episodes = []
             self._populate_episodes()
+
+    @staticmethod
+    def _episodes_for_feed(feed) -> list:
+        """Return the feed's episodes, preferring the hydrated in-memory
+        list over a fresh disk read on every selection change."""
+        episodes = getattr(feed, "episodes", None)
+        if isinstance(episodes, list):
+            return list(episodes)
+        return load_feed_episodes(feed.feed_id)
 
     def _populate_episodes(self):
         self.episode_store.splice(0, self.episode_store.get_n_items())
@@ -295,8 +349,24 @@ class PodcastsTab(Gtk.Box):
                 continue
             duration_str = self._format_duration(episode.duration)
             self._filtered_episodes.append(episode)
-            display = f"{title}|{duration_str}|{episode.played}"
+            display = (
+                f"{title}|{duration_str}|{episode.played}|"
+                f"{self._format_episode_date(episode.pub_date)}"
+            )
             self.episode_store.append(display)
+
+    @staticmethod
+    def _format_episode_date(pub_date: str) -> str:
+        """Short 'Mon DD' style date from an RSS pubDate, '' when unknown."""
+        if not pub_date:
+            return ""
+        try:
+            dt = parsedate_to_datetime(pub_date)
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        if dt is None:
+            return ""
+        return dt.strftime("%b %d")
 
     def _format_duration(self, seconds: int) -> str:
         if not seconds:
@@ -322,7 +392,7 @@ class PodcastsTab(Gtk.Box):
             selected = position
         if selected is not None and 0 <= selected < len(self.feeds):
             self.selected_feed = self.feeds[selected]
-            self.episodes = load_feed_episodes(self.selected_feed.feed_id)
+            self.episodes = self._episodes_for_feed(self.selected_feed)
             self._populate_episodes()
         else:
             self.selected_feed = None
@@ -330,7 +400,27 @@ class PodcastsTab(Gtk.Box):
             self._populate_episodes()
 
     def on_episode_filter_changed(self, entry):
+        # Debounce: rebuilding the episode store on every keystroke is costly
+        # for feeds with hundreds of episodes.
+        if self._episode_filter_timer_id:
+            cancel = getattr(self.player, "_cancel_source", None)
+            if cancel is not None:
+                cancel(self._episode_filter_timer_id)
+            else:
+                GLib.source_remove(self._episode_filter_timer_id)
+        oneshot = getattr(self.player, "_register_oneshot_timer", None)
+        register = oneshot or getattr(self.player, "_register_timer", None)
+        if register is not None:
+            self._episode_filter_timer_id = register(200, self._apply_episode_filter)
+        else:
+            self._episode_filter_timer_id = GLib.timeout_add(
+                200, self._apply_episode_filter
+            )
+
+    def _apply_episode_filter(self):
+        self._episode_filter_timer_id = 0
         self._populate_episodes()
+        return False
 
     def on_episode_activated(self, list_view, position):
         if not (
@@ -353,7 +443,7 @@ class PodcastsTab(Gtk.Box):
             try:
                 path = fetch_podcast_artwork(episode.artwork_url)
             except Exception as exc:
-                logging.getLogger(__name__).debug(
+                log.debug(
                     "Podcast artwork fetch failed: %s", exc
                 )
                 return False
@@ -427,10 +517,10 @@ class PodcastsTab(Gtk.Box):
         if not hasattr(self.player, "status_label"):
             return
         feed_id = PodcastFeed.generate_feed_id(feed_url)
-        token = self._feed_sync_tokens.get(feed_id, 0) + 1
-        self._feed_sync_tokens[feed_id] = token
+        token_box = {}
 
         def _sync_worker():
+            token = token_box["token"]
             if self._shutting_down:
                 return
             try:
@@ -455,17 +545,25 @@ class PodcastsTab(Gtk.Box):
                     f"Sync failed: {e}",
                 )
             except Exception:
-                logging.getLogger(__name__).exception("Sync failed")
+                log.exception("Sync failed")
                 self._schedule_sync_callback(
                     self._post_status_if_current,
                     feed_id,
                     token,
                     "Sync failed: unexpected error",
                 )
+            finally:
+                with self._feed_sync_lock:
+                    if self.sync_threads.get(feed_url) is threading.current_thread():
+                        self.sync_threads.pop(feed_url, None)
 
         thread = threading.Thread(target=_sync_worker, daemon=True, name="PodcastSync")
         if not self._claim_feed_sync_slot(feed_url, thread):
             return
+        # Allocate the generation token only after the slot claim succeeds;
+        # bumping it before would invalidate the still-running sync's result.
+        token_box["token"] = self._feed_sync_tokens.get(feed_id, 0) + 1
+        self._feed_sync_tokens[feed_id] = token_box["token"]
         thread.start()
         if hasattr(self.player, "status_label"):
             self.player.set_status_message("Syncing feed...")
@@ -533,7 +631,7 @@ class PodcastsTab(Gtk.Box):
         if callable(invalidate):
             invalidate(new_feed.feed_id)
         if not save_podcast_state(self.feeds, new_feed.feed_id, new_feed.episodes):
-            logging.getLogger(__name__).error(
+            log.error(
                 "Failed to persist synced feed %s", new_feed.feed_id
             )
             if hasattr(self.player, "status_label"):
@@ -571,7 +669,7 @@ class PodcastsTab(Gtk.Box):
         # invalidated via ``_invalidate_podcast_persists`` above.
         _remove = _linamp_attr("remove_podcast_feed", remove_podcast_feed)
         if not _remove(feed.feed_id):
-            logging.getLogger(__name__).error(
+            log.error(
                 "Failed to remove podcast feed %s", feed.feed_id
             )
             self.feeds.insert(selected, feed)
@@ -610,10 +708,10 @@ class PodcastsTab(Gtk.Box):
     def _sync_feed(self, feed: PodcastFeed):
         feed_url = feed.feed_url
         feed_id = feed.feed_id
-        token = self._feed_sync_tokens.get(feed_id, 0) + 1
-        self._feed_sync_tokens[feed_id] = token
+        token_box = {}
 
         def _sync_worker():
+            token = token_box["token"]
             if self._shutting_down:
                 return
             try:
@@ -634,7 +732,7 @@ class PodcastsTab(Gtk.Box):
                     f"Sync failed for {feed.title}: {e}",
                 )
             except Exception:
-                logging.getLogger(__name__).exception("Sync failed for %s", feed.title)
+                log.exception("Sync failed for %s", feed.title)
                 self._schedule_sync_callback(
                     self._post_status_if_current,
                     feed_id,
@@ -649,6 +747,8 @@ class PodcastsTab(Gtk.Box):
         thread = threading.Thread(target=_sync_worker, daemon=True, name="PodcastSync")
         if not self._claim_feed_sync_slot(feed_url, thread):
             return
+        token_box["token"] = self._feed_sync_tokens.get(feed_id, 0) + 1
+        self._feed_sync_tokens[feed_id] = token_box["token"]
         thread.start()
 
     def _claim_feed_sync_slot(self, feed_url: str, thread: threading.Thread) -> bool:
@@ -730,12 +830,23 @@ class PodcastsTab(Gtk.Box):
         if persist is not None:
             try:
                 persist(feed_id, episodes_snapshot, feeds_snapshot)
-                return
             except Exception:
-                logging.getLogger(__name__).debug(
+                log.debug(
                     "Unified episode persist failed; falling back"
                 )
+            else:
+                self._sync_feed_episodes(feed_id)
+                return
         save_feed_episodes(feed_id, episodes_snapshot)
+        self._sync_feed_episodes(feed_id)
+
+    def _sync_feed_episodes(self, feed_id: str) -> None:
+        """Mirror the in-memory episode state onto ``self.feeds`` so feed
+        unplayed counts stay correct without a resync or restart."""
+        for feed in self.feeds:
+            if feed.feed_id == feed_id:
+                feed.episodes = list(self.episodes)
+                break
 
     def _add_default_feed(self):
         """Add NPR Up First as the default starter feed."""

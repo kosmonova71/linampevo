@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -12,7 +14,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .constants import RADIO_LOGO_CACHE_DIR, RADIO_STATIONS_FILE
+from .core import _atomic_write_json, _get_safe_session, _validate_url_dns
 from .deps import PIL_AVAILABLE, REQUESTS_AVAILABLE, BytesIO, Image, requests
+
+if REQUESTS_AVAILABLE:
+    from .core import _read_response_capped
+
+log = logging.getLogger(__name__)
 
 DEFAULT_RADIO_STATIONS = [
     {
@@ -77,6 +85,12 @@ def load_radio_stations() -> list[dict[str, str]]:
             if not isinstance(s, dict):
                 continue
             item = dict(s)
+            # User-edited configs may contain non-string values; coerce the
+            # fields the UI calls str methods on.
+            for key in ("name", "genre", "url", "logo", "homepage"):
+                value = item.get(key)
+                if value is not None and not isinstance(value, str):
+                    item[key] = str(value)
             base = defaults_by_name.get(item.get("name", ""), {})
             if not item.get("logo") and base.get("logo"):
                 item["logo"] = base["logo"]
@@ -86,26 +100,21 @@ def load_radio_stations() -> list[dict[str, str]]:
         return merged
 
     if not RADIO_STATIONS_FILE.exists():
-        return DEFAULT_RADIO_STATIONS.copy()
+        return [dict(s) for s in DEFAULT_RADIO_STATIONS]
     try:
         with open(RADIO_STATIONS_FILE, encoding="utf-8") as f:
             stations = json.load(f)
-        if isinstance(stations, list) and stations:
+        # An empty list is a valid config ("user removed all stations"); only
+        # malformed/non-list JSON falls back to the built-in defaults.
+        if isinstance(stations, list):
             return _merge_defaults(stations)
     except (json.JSONDecodeError, OSError):
-        logging.getLogger(__name__).debug("Failed to load radio stations config, using defaults")
-    return DEFAULT_RADIO_STATIONS.copy()
+        log.debug("Failed to load radio stations config, using defaults")
+    return [dict(s) for s in DEFAULT_RADIO_STATIONS]
 
 
 def save_radio_stations(stations: list[dict[str, str]]) -> bool:
-    config_dir = RADIO_STATIONS_FILE.parent
-    config_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        with open(RADIO_STATIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(stations, f, indent=2, ensure_ascii=False)
-        return True
-    except OSError:
-        return False
+    return _atomic_write_json(RADIO_STATIONS_FILE, stations)
 
 
 def _radio_logo_cache_path(logo_url: str) -> Path:
@@ -115,6 +124,28 @@ def _radio_logo_cache_path(logo_url: str) -> Path:
 
 
 _FAILED_LOGO_URLS: set[str] = set()
+_MAX_FAILED_LOGO_URLS = 512
+# url -> Event: lets duplicate callers wait for the in-flight download
+# instead of getting a spurious None (which the UI records as "no logo").
+_INFLIGHT_LOGO_URLS: dict[str, threading.Event] = {}
+_LOGO_FETCH_LOCK = threading.Lock()
+
+
+def _logo_failed(url: str) -> bool:
+    with _LOGO_FETCH_LOCK:
+        return url in _FAILED_LOGO_URLS
+
+
+def _logo_mark_failed(url: str) -> None:
+    with _LOGO_FETCH_LOCK:
+        if len(_FAILED_LOGO_URLS) >= _MAX_FAILED_LOGO_URLS:
+            _FAILED_LOGO_URLS.clear()
+        _FAILED_LOGO_URLS.add(url)
+
+
+def _logo_mark_ok(url: str) -> None:
+    with _LOGO_FETCH_LOCK:
+        _FAILED_LOGO_URLS.discard(url)
 
 
 def fetch_radio_logo(logo_url: str, timeout: float = 8.0) -> Path | None:
@@ -122,7 +153,8 @@ def fetch_radio_logo(logo_url: str, timeout: float = 8.0) -> Path | None:
 
     Returns None if the logo cannot be fetched or requests/PIL are unavailable.
     Failed URLs are remembered for the session so dead hosts are not retried
-    on every list rebind; transient errors get one retry.
+    on every list rebind; transient errors get one retry. Concurrent callers
+    for the same URL wait on the in-flight fetch and re-check the cache.
     """
     if not logo_url or not isinstance(logo_url, str):
         return None
@@ -130,43 +162,93 @@ def fetch_radio_logo(logo_url: str, timeout: float = 8.0) -> Path | None:
         # Local path support
         p = Path(logo_url).expanduser()
         return p if p.is_file() else None
-    if logo_url in _FAILED_LOGO_URLS:
+    if _logo_failed(logo_url):
         return None
     cache_path = _radio_logo_cache_path(logo_url)
     if cache_path.exists() and cache_path.stat().st_size > 0:
         return cache_path
+    if not _validate_url_dns(logo_url):
+        return None
     if not REQUESTS_AVAILABLE or not PIL_AVAILABLE:
+        return None
+    with _LOGO_FETCH_LOCK:
+        event = _INFLIGHT_LOGO_URLS.get(logo_url)
+        if event is None:
+            event = threading.Event()
+            _INFLIGHT_LOGO_URLS[logo_url] = event
+            is_fetcher = True
+        else:
+            is_fetcher = False
+    if not is_fetcher:
+        # Another thread is downloading this logo; wait for it, then serve
+        # the cache it populated (or give up if it failed).
+        event.wait(timeout + 2.0)
+        if cache_path.exists() and cache_path.stat().st_size > 0:
+            return cache_path
         return None
     try:
         RADIO_LOGO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        session = requests.Session()
-        session.headers.update(
-            {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 LinAmp/1.0"}
-        )
+        session = _get_safe_session()
         resp = None
         for attempt in range(2):
             try:
-                resp = session.get(logo_url, timeout=timeout, verify=True)
+                resp = session.get(logo_url, timeout=timeout, verify=True, stream=True)
                 break
             except requests.RequestException:
                 if attempt == 1:
                     raise
                 time.sleep(0.75)
-        if resp.status_code != 200 or not resp.content:
+        try:
+            if resp.status_code != 200:
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    # Rate-limited / server-side failures are transient:
+                    # don't poison the session cache, retry next time.
+                    log.debug(
+                        "Transient logo fetch failure for %s: HTTP %s",
+                        logo_url, resp.status_code,
+                    )
+                    return None
+                # Dead endpoints are remembered too, not just exceptions, so
+                # a 404 logo isn't re-fetched on every list rebind.
+                _logo_mark_failed(logo_url)
+                return None
+            data = _read_response_capped(resp)
+        finally:
+            resp.close()
+        if not data:
             return None
-        img = Image.open(BytesIO(resp.content))
+        img = Image.open(BytesIO(data))
         if img.mode in ("RGBA", "LA", "P"):
             img = img.convert("RGBA")
         else:
             img = img.convert("RGB")
         img.thumbnail((128, 128), Image.Resampling.LANCZOS)
-        img.save(cache_path, format="PNG", optimize=True)
-        _FAILED_LOGO_URLS.discard(logo_url)
+        # Temp file + rename: never let a reader see a partial PNG.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(RADIO_LOGO_CACHE_DIR),
+            prefix=cache_path.name + ".",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "wb") as tmp_f:
+                img.save(tmp_f, format="PNG", optimize=True)
+            os.replace(tmp_name, cache_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        _logo_mark_ok(logo_url)
         return cache_path
     except (requests.RequestException, OSError, Image.UnidentifiedImageError) as e:
-        _FAILED_LOGO_URLS.add(logo_url)
-        logging.getLogger(__name__).debug("Failed to fetch radio logo from %s: %s", logo_url, e)
+        _logo_mark_failed(logo_url)
+        log.debug("Failed to fetch radio logo from %s: %s", logo_url, e)
         return None
+    finally:
+        with _LOGO_FETCH_LOCK:
+            _INFLIGHT_LOGO_URLS.pop(logo_url, None)
+        event.set()
 
 
 def preload_radio_logos(stations: list[dict]) -> None:
@@ -181,7 +263,7 @@ def preload_radio_logos(stations: list[dict]) -> None:
                 try:
                     fetch_radio_logo(url)
                 except Exception as e:
-                    logging.getLogger(__name__).debug("Radio logo preload failed: %s", e)
+                    log.debug("Radio logo preload failed: %s", e)
 
     threading.Thread(target=_worker, daemon=True, name="RadioLogoPreload").start()
 
@@ -214,5 +296,8 @@ class RadioStation:
 
     @staticmethod
     def validate_url(url: str) -> bool:
-        parsed = urlparse(url)
-        return parsed.scheme in ("http", "https")
+        try:
+            parsed = urlparse(url or "")
+        except ValueError:
+            return False
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)

@@ -1,12 +1,15 @@
-"""Milkdrop-style visualizer tab driven by live GStreamer audio."""
+"""Audio-reactive visualizer tab driven by live GStreamer audio."""
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
 
-from ..deps import EVO_AVAILABLE, EvoConfig, EvoRenderer, GLib, Gst, Gtk, np
+from ..deps import EVO_AVAILABLE, GLib, Gst, Gtk, np
+
+log = logging.getLogger(__name__)
 
 # Cache FFT windows to avoid repeated allocations
 _hanning_window_cache: dict[int, np.ndarray] = {}
@@ -22,6 +25,26 @@ def _get_hanning_window(size: int) -> np.ndarray:
 # Pre-computed FFT sizes (powers of 2)
 _FFT_SIZES = [512, 1024, 2048, 4096, 8192, 16384]
 
+# Cached strided-downsample index arrays for the spectrum/flux reducers,
+# keyed by (input_size, output_size); avoids allocating arange products on
+# every analysis pass.
+_downsample_index_cache: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _downsample(x: np.ndarray, n: int) -> np.ndarray:
+    """Pick *n* evenly spaced bins from *x* (identity when already small)."""
+    if x.size <= n:
+        return x
+    key = (x.size, n)
+    idx = _downsample_index_cache.get(key)
+    if idx is None:
+        step = x.size / n
+        idx = (np.arange(n) * step).astype(np.int64)
+        if len(_downsample_index_cache) > 256:
+            _downsample_index_cache.clear()
+        _downsample_index_cache[key] = idx
+    return x[idx]
+
 # Analysis bands (Hz): sub, bass, low-mid, presence, high, air.
 # The three shader bands are RMS-combined from these so the split is
 # perceptual rather than three arbitrary wide slices.
@@ -34,6 +57,18 @@ _BAND_EDGES = (
     (8000.0, 16000.0),
 )
 
+# Visual themes: ``palette`` swaps every palette-category node in the current
+# shader-graph genome to that node type (all palette nodes share the same
+# hue/t -> col ports, so rewiring is unnecessary); ``wash`` is an optional
+# translucent full-area tint drawn above the GL surface.
+VISUAL_THEMES = {
+    "Default": {"palette": None, "wash": None},
+    "Aurora": {"palette": "palette_spectral", "wash": (0.10, 0.55, 0.85, 0.07)},
+    "Ember": {"palette": "palette_plasma", "wash": (0.85, 0.30, 0.08, 0.08)},
+    "Ultraviolet": {"palette": "palette_cosine", "wash": (0.45, 0.15, 0.70, 0.08)},
+    "Noir": {"palette": "palette_spectral", "wash": (0.0, 0.0, 0.0, 0.18)},
+}
+
 
 def _get_fft_size(n: int) -> int:
     """Get optimal FFT size for given sample count."""
@@ -43,17 +78,18 @@ def _get_fft_size(n: int) -> int:
 
 
 class EvoVisualizerTab(Gtk.Box):
-    """GTK tab that hosts a Milkdrop-style visualizer driven by live GStreamer audio."""
+    """GTK tab that hosts an audio-reactive visualizer driven by live GStreamer audio."""
 
-    def __init__(self, player, available_presets=None):
+    def __init__(self, player):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
 
         self.player = player
-        self.available_presets = available_presets or []
+        # ``self.player`` is later swapped for the GstPlayBin by the audio
+        # engine; keep the window for dialogs and status messages.
+        self._window = player
 
         # Visualizer state
         self.visualizer = None
-        self.visualizer_type = None
         self._rendering_enabled = True
 
         # Audio probe state
@@ -73,6 +109,9 @@ class EvoVisualizerTab(Gtk.Box):
         self._audio_sample_rate = 44100.0
         self._audio_dt = 0.0
         self._last_audio_time = time.time()
+        # Coalesces the per-buffer idle_add flood into at most one pending
+        # callback on the main loop.
+        self._audio_push_pending = False
 
         # Analysis state (beat / smoothing)
         self._beat_bass_avg = 0.0
@@ -86,7 +125,6 @@ class EvoVisualizerTab(Gtk.Box):
         self._peak_smooth = 0.0
 
         # Beat state
-        self._beat = 0.0
         self._beat_phase = 0.0  # 0.0-1.0 for visualizer beat animation
         self._beat_min_peak = 0.15  # Minimum energy threshold for beat
 
@@ -96,14 +134,19 @@ class EvoVisualizerTab(Gtk.Box):
         self._cached_freqs = None
         self._band_mask_cache = {}
 
+        # Last parsed pad caps -> (caps_string, format, rate, channels);
+        # renegotiation is rare, so the per-buffer structure walk is skipped
+        # while the caps string is unchanged.
+        self._probe_caps_key = None
+        self._probe_fmt = None
+        self._probe_rate = None
+        self._probe_channels = None
+
         # Spectral-flux beat tracking + adaptive per-band ceilings so
         # quiet material still produces visible motion
         self._flux_prev = None
         self._flux_avg = 0.0
         self._band_peak = {"bass": 0.02, "mid": 0.02, "treb": 0.02}
-
-        self._audio_consume_timer_id = None
-        self._last_vis_update = 0.0
 
         # Widget setup
         self.set_visible(True)
@@ -115,28 +158,34 @@ class EvoVisualizerTab(Gtk.Box):
         self.set_valign(Gtk.Align.FILL)
         self.add_css_class("visualizer-widget")
 
-        use_evo = EVO_AVAILABLE and EvoRenderer is not None
-        if use_evo:
-            self.visualizer = EvoRenderer(EvoConfig())
-            self.visualizer.set_hexpand(True)
-            self.visualizer.set_vexpand(True)
-            self.visualizer.set_hexpand_set(True)
-            self.visualizer.set_vexpand_set(True)
-            self.visualizer.set_halign(Gtk.Align.FILL)
-            self.visualizer.set_valign(Gtk.Align.FILL)
-            self.visualizer.set_visible(True)
-            self.visualizer.add_css_class("visualizer-glarea")
-            # Wrap the GLArea in an overlay so the Cairo mutation-heatmap
-            # DrawingArea has somewhere to draw (a Gtk.GLArea cannot host
-            # Cairo children and its render signal passes a GdkGLContext).
-            self.append(self.visualizer.build_heatmap_overlay())
-            self.visualizer_type = "evo"
+        # Translucent color-wash overlay, stacked above the GL surface when
+        # the visualizer exists.
+        self._theme_wash = Gtk.DrawingArea()
+        self._theme_wash.set_can_target(False)
+        self._theme_wash.set_hexpand(True)
+        self._theme_wash.set_vexpand(True)
+        self._theme_wash.set_halign(Gtk.Align.FILL)
+        self._theme_wash.set_valign(Gtk.Align.FILL)
+        self._theme_wash.set_draw_func(self._on_theme_wash_draw)
+        self._theme_wash.set_visible(False)
+        self._theme_rgba = None
+        self._viz_host = None
 
-            self.visualizer.set_available_milk_files(sorted(self.available_presets))
-            self.visualizer._disable_auto_switching = not self.player.settings.milkdrop_auto_switch
-
+        # The EvoRenderer (Gtk.GLArea + full evolution engine) is expensive to
+        # create, so it is only built when the Visualizer tab is first shown —
+        # see ensure_visualizer(), called from the notebook's switch-page.
+        self._placeholder = None
+        # np is None when numpy is missing; the probe/FFT path would crash,
+        # so treat the tab as unavailable rather than building a dead host.
+        if EVO_AVAILABLE and np is not None:
+            self._placeholder = Gtk.Label(label="Visualizer")
+            self._placeholder.set_hexpand(True)
+            self._placeholder.set_vexpand(True)
+            self._placeholder.set_halign(Gtk.Align.CENTER)
+            self._placeholder.set_valign(Gtk.Align.CENTER)
+            self._placeholder.add_css_class("placeholder-label")
+            self.append(self._placeholder)
             self.connect("map", self._on_map)
-            self.update_audio = self.visualizer.update_audio
         else:
             placeholder = Gtk.Label(label="Visualizer not available")
             placeholder.set_hexpand(True)
@@ -146,12 +195,122 @@ class EvoVisualizerTab(Gtk.Box):
             placeholder.add_css_class("placeholder-label")
             self.append(placeholder)
 
+    def ensure_visualizer(self):
+        """Build the visualizer host on first use and re-arm it on later visits.
+
+        Called by the window when the Visualizer notebook page is selected.
+        Safe to call repeatedly.
+        """
+        if not EVO_AVAILABLE or np is None:
+            return
+        if self._viz_host is None:
+            try:
+                from evo_visualizer import EvoConfig, EvoRenderer
+            except Exception as e:
+                log.error(
+                    "Visualizer backend import failed: %s", e
+                )
+                return
+            try:
+                self._viz_host = Gtk.Overlay()
+                self._viz_host.set_hexpand(True)
+                self._viz_host.set_vexpand(True)
+                self._viz_host.set_hexpand_set(True)
+                self._viz_host.set_vexpand_set(True)
+                self._viz_host.set_halign(Gtk.Align.FILL)
+                self._viz_host.set_valign(Gtk.Align.FILL)
+                self._viz_host.add_css_class("visualizer-glarea")
+                if self._placeholder is not None:
+                    self._placeholder.unparent()
+                    self._placeholder = None
+                self.append(self._viz_host)
+                # Translucent theme wash sits above the fused scene.
+                self._viz_host.add_overlay(self._theme_wash)
+                self._switch_visualizer(EvoRenderer, EvoConfig)
+            except Exception as e:
+                log.error(
+                    "Visualizer host creation failed: %s", e
+                )
+                return
+        # The tab is being shown: make sure audio probing/rendering is armed
+        # even if a previous visit ran cleanup().
+        self._rendering_enabled = True
+        self._reconnect_audio_probe()
+        # The PulseAudio monitor pipeline is created lazily on first use.
+        player = getattr(self, "player", None)
+        ensure_capture = getattr(player, "ensure_system_audio_capture", None)
+        if ensure_capture is not None:
+            ensure_capture()
+
+    def _switch_visualizer(self, evo_cls, evo_config_cls):
+        """Build the visualizer inside ``_viz_host``.
+
+        Single Evo renderer: the reactor now lives inside the evolving
+        effects pipeline (``linamp_data/effects/reactor.frag``), so it
+        shares the shader-graph evolution, folder textures, crossfades
+        and audio reactivity automatically.
+        """
+        if self._viz_host is None:
+            return
+        old = self.visualizer
+        try:
+            viz = evo_cls(
+                evo_config_cls(
+                    # High-quality preset: adaptive controller stays enabled,
+                    # but its degradation floors are raised so trails, shader
+                    # complexity and post-processing rarely drop on iGPUs.
+                    perf_min_feedback_scale=0.9,
+                    perf_min_internal_scale=0.9,
+                    perf_min_raymarch_steps=24,
+                    perf_min_fractal_layers=6,
+                    perf_min_particle_count=8,
+                    perf_min_bloom_passes=2,
+                    perf_min_dof_samples=4,
+                    perf_min_lighting_samples=4,
+                    perf_min_shadow_samples=2,
+                    perf_min_feedback_history=1,
+                    # Each upload is a synchronous GL compile+link on the
+                    # render thread (~5-7 ms); 4/frame can spike a whole
+                    # frame budget, so land fresh shaders more gradually.
+                    async_shader_uploads_per_frame=2,
+                )
+            )
+        except Exception as e:
+            log.error(
+                "Visualizer creation failed: %s", e
+            )
+            return
+        try:
+            cleanup = getattr(old, "cleanup", None)
+            if callable(cleanup):
+                cleanup()
+        except Exception:
+            pass
+
+        self.visualizer = viz
+        viz.add_css_class("visualizer-glarea")
+        overlay = viz.build_heatmap_overlay()
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
+        self._viz_host.set_child(overlay)
+        # Keep input flowing to the GL surface under the theme wash.
+        self._theme_wash.set_can_target(False)
+        self.update_audio = viz.update_audio
+
+        settings = getattr(self._window, "settings", None)
+        self._apply_theme(getattr(settings, "visualizer_theme", "Default"), persist=False)
+        GLib.idle_add(self._delayed_render_trigger)
+        self._reconnect_audio_probe()
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     def _on_map(self, widget):
-        """Trigger a render once the widget is mapped and has a real size."""
+        """Re-arm audio/rendering when the tab is (re)shown and queue a render."""
+        if self.visualizer is not None:
+            self._rendering_enabled = True
+            self._reconnect_audio_probe()
         GLib.timeout_add(50, self._delayed_render_trigger)
 
     def _delayed_render_trigger(self):
@@ -160,16 +319,12 @@ class EvoVisualizerTab(Gtk.Box):
         w = self.visualizer.get_width()
         h = self.visualizer.get_height()
         if w > 10 and h > 10:
-            self.visualizer.queue_render()
+            self.visualizer.queue_render_once()
         return False
 
     def cleanup(self):
         """Stop all audio probing and rendering. Safe to call multiple times."""
         self._rendering_enabled = False
-
-        if self._audio_consume_timer_id is not None:
-            GLib.source_remove(self._audio_consume_timer_id)
-            self._audio_consume_timer_id = None
 
         if self._probe_retry_id is not None:
             GLib.source_remove(self._probe_retry_id)
@@ -183,6 +338,14 @@ class EvoVisualizerTab(Gtk.Box):
         self._probe_pad = None
         self._probe_connecting = False
         self._probe_retry_count = 0
+        self._audio_push_pending = False
+
+        # Pause the system-audio monitor while the tab is hidden; it is
+        # resumed by ensure_system_audio_capture() on the next visit.
+        player = getattr(self, "player", None)
+        pause_capture = getattr(player, "pause_system_audio_capture", None)
+        if pause_capture is not None:
+            pause_capture()
 
     # ------------------------------------------------------------------
     # Probe attachment
@@ -218,6 +381,8 @@ class EvoVisualizerTab(Gtk.Box):
 
     def _reconnect_audio_probe(self):
         """Attach or re-attach the probe when the sink/pad changes."""
+        if self.visualizer is None:
+            return
         if self._probe_connecting:
             return
 
@@ -243,7 +408,7 @@ class EvoVisualizerTab(Gtk.Box):
 
             self.audio_probe_id = sink_pad.add_probe(
                 Gst.PadProbeType.BUFFER,
-                self._milkdrop_audio_probe_callback,
+                self._audio_probe_callback,
                 None,
             )
             self._probe_sink = audio_sink
@@ -276,9 +441,9 @@ class EvoVisualizerTab(Gtk.Box):
     # Probe callback → analysis → visualizer
     # ------------------------------------------------------------------
 
-    def _milkdrop_audio_probe_callback(self, pad, info, user_data):
+    def _audio_probe_callback(self, pad, info, user_data):
         """GStreamer pad probe: capture buffer and schedule analysis on the main loop."""
-        if not self._rendering_enabled:
+        if not self._rendering_enabled or self.visualizer is None:
             return Gst.PadProbeReturn.OK
 
         buffer = info.get_buffer()
@@ -294,10 +459,10 @@ class EvoVisualizerTab(Gtk.Box):
             if audio is None or len(audio) == 0:
                 return Gst.PadProbeReturn.OK
 
-            # Convert to float32 array without copy where possible
-            audio_array = np.asarray(audio, dtype=np.float32)
-            audio_array = np.nan_to_num(audio_array, nan=0.0, posinf=1.0, neginf=-1.0)
-            audio_array = np.clip(audio_array, -1.0, 1.0)
+            # The array views the Gst buffer's memory, which is released by
+            # unmap() below, so hand the consumer an owned copy. NaN/clip
+            # cleanup happens once in _compute_audio_levels.
+            audio_array = audio.copy()
 
             # Quick atomic update without full lock for sequence
             with self._audio_lock:
@@ -310,7 +475,8 @@ class EvoVisualizerTab(Gtk.Box):
             self._audio_dt = now - self._last_audio_time
             self._last_audio_time = now
 
-            if self.visualizer is not None:
+            if self.visualizer is not None and not self._audio_push_pending:
+                self._audio_push_pending = True
                 GLib.idle_add(self._process_and_push_audio)
         finally:
             buffer.unmap(map_info)
@@ -319,6 +485,7 @@ class EvoVisualizerTab(Gtk.Box):
 
     def _process_and_push_audio(self):
         """Consume the latest audio buffer, compute levels, push to visualizer."""
+        self._audio_push_pending = False
         if not self._rendering_enabled or self.visualizer is None:
             return False
 
@@ -373,9 +540,14 @@ class EvoVisualizerTab(Gtk.Box):
         # Windowed FFT - use cached window and freqs
         fft_size = _get_fft_size(nn)
 
-        # Update cache if FFT size changed
-        if fft_size != self._cached_fft_size:
+        # Update cache if FFT size or sample rate changed — the freq axis
+        # depends on both, and band masks are built from _cached_freqs.
+        if (
+            fft_size != self._cached_fft_size
+            or int(rate) != getattr(self, "_cached_rate", None)
+        ):
             self._cached_fft_size = fft_size
+            self._cached_rate = int(rate)
             self._cached_window = _get_hanning_window(fft_size)
             self._cached_freqs = np.fft.rfftfreq(fft_size, d=1.0 / rate)
 
@@ -386,13 +558,9 @@ class EvoVisualizerTab(Gtk.Box):
             # Use last fft_size samples, multiply by cached window (no copy needed)
             windowed = xx[-fft_size:] * window
         else:
-            # Efficient: only reallocate window if size changed
-            if self._cached_window is not None and len(self._cached_window) != nn:
-                windowed = np.zeros(fft_size, dtype=np.float32)
-            else:
-                windowed = np.zeros_like(xx, dtype=np.float32)
-                windowed.fill(0.0)
-            # Apply window to available samples
+            # Zero-pad to fft_size so the rfft output always matches the
+            # cached freq/mask sizes; zeros_like(xx) would be nn long.
+            windowed = np.zeros(fft_size, dtype=np.float32)
             windowed[:nn] = xx * self._cached_window[:nn]
 
         spec = np.abs(np.fft.rfft(windowed)).astype(np.float32)
@@ -461,9 +629,7 @@ class EvoVisualizerTab(Gtk.Box):
         lmax = float(logspec.max()) if logspec.size else 0.0
         flux_sig = logspec / (lmax + 1e-9) if lmax > 1e-9 else logspec * 0.0
         n_flux = 96
-        if flux_sig.size > n_flux:
-            step = flux_sig.size / n_flux
-            flux_sig = flux_sig[(np.arange(n_flux) * step).astype(np.int64)]
+        flux_sig = _downsample(flux_sig, n_flux)
         if self._flux_prev is not None and flux_sig.shape == self._flux_prev.shape:
             flux = float(np.sum(np.maximum(flux_sig - self._flux_prev, 0.0)))
         else:
@@ -473,11 +639,7 @@ class EvoVisualizerTab(Gtk.Box):
 
         # Downsampled normalised spectrum for downstream DNA analysis.
         n_spec = 256
-        if spec_n.size > n_spec:
-            step = spec_n.size / n_spec
-            spectrum = spec_n[(np.arange(n_spec) * step).astype(np.int64)].astype(np.float32)
-        else:
-            spectrum = spec_n.astype(np.float32)
+        spectrum = _downsample(spec_n, n_spec).astype(np.float32)
 
         # Beat detector: bass-level rise over its own recent average, or a
         # spectral-flux onset, with a refractory period.
@@ -500,7 +662,8 @@ class EvoVisualizerTab(Gtk.Box):
             and gate > 0.04
             and refractory_ok
         )
-        beat = 1.0 if (energy_beat or flux_beat) else 0.0
+        beat_aware = getattr(self.player, "beat_aware_enabled", True)
+        beat = 1.0 if (beat_aware and (energy_beat or flux_beat)) else 0.0
         if beat > 0.5:
             self._last_beat_time = now
 
@@ -579,16 +742,31 @@ class EvoVisualizerTab(Gtk.Box):
 
         if pad is not None:
             caps = pad.get_current_caps()
+            # Pad caps only change on renegotiation; skip the structure walk
+            # (several GObject calls per audio buffer) while they are equal.
             if caps is not None and caps.get_size() > 0:
-                structure = caps.get_structure(0)
-                if structure is not None:
-                    fmt = structure.get_string("format")
-                    ok, ch = structure.get_int("channels")
-                    if ok and ch > 0:
-                        channels = ch
-                    ok, r = structure.get_int("rate")
-                    if ok and r > 0:
-                        rate = float(r)
+                caps_key = caps.to_string()
+                if caps_key != self._probe_caps_key:
+                    self._probe_caps_key = caps_key
+                    self._probe_fmt = None
+                    self._probe_rate = None
+                    self._probe_channels = None
+                    structure = caps.get_structure(0)
+                    if structure is not None:
+                        f = structure.get_string("format")
+                        if f:
+                            self._probe_fmt = f
+                        ok, ch = structure.get_int("channels")
+                        if ok and ch > 0:
+                            self._probe_channels = ch
+                        ok, r = structure.get_int("rate")
+                        if ok and r > 0:
+                            self._probe_rate = float(r)
+                fmt = self._probe_fmt
+                if self._probe_channels:
+                    channels = self._probe_channels
+                if self._probe_rate:
+                    rate = self._probe_rate
 
         if fmt is None:
             fmt = "F32LE"
@@ -657,3 +835,58 @@ class EvoVisualizerTab(Gtk.Box):
                 audio = audio[:-remainder]
 
         return audio, rate, channels
+
+    # ------------------------------------------------------------------
+    # Visual themes
+    # ------------------------------------------------------------------
+
+    def _apply_theme(self, name, persist=True):
+        theme = VISUAL_THEMES.get(name) or VISUAL_THEMES["Default"]
+        viz = self.visualizer
+        palette = theme.get("palette")
+        if viz is not None and palette:
+            try:
+                genome = getattr(viz, "genome", None)
+                graph = getattr(genome, "graph", None)
+                if graph is not None:
+                    from evo_visualizer.shader_graph import NODE_LIBRARY
+
+                    tpl = NODE_LIBRARY.get(palette, {})
+                    for node in graph.nodes.values():
+                        if (
+                            NODE_LIBRARY.get(node.ntype, {}).get("category")
+                            != "palette"
+                            or node.ntype == palette
+                        ):
+                            continue
+                        node.ntype = palette
+                        node.params = {
+                            k: default
+                            for k, (_ptype, default) in tpl.get("params", {}).items()
+                        }
+                    invalidate = getattr(genome, "_invalidate_shader_signature", None)
+                    if callable(invalidate):
+                        invalidate()
+            except Exception as e:
+                log.debug(
+                    "Theme palette swap failed: %s", e
+                )
+        self._theme_rgba = theme.get("wash")
+        self._theme_wash.set_visible(self._theme_rgba is not None)
+        self._theme_wash.queue_draw()
+        if persist:
+            settings = getattr(self._window, "settings", None)
+            if settings is not None:
+                settings.visualizer_theme = name
+                schedule = getattr(self._window, "_schedule_settings_save", None)
+                if schedule is not None:
+                    schedule()
+
+    def _on_theme_wash_draw(self, widget, cr, width, height):
+        rgba = self._theme_rgba
+        if not rgba:
+            return False
+        cr.set_source_rgba(*rgba)
+        cr.paint()
+        return False
+

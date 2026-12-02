@@ -7,9 +7,11 @@ This module must be imported before any GTK/GStreamer code runs.
 
 from __future__ import annotations
 
+import importlib.util
 import locale
 import logging
 import sys
+from io import BytesIO  # noqa: F401  (re-exported for the package)
 
 try:
     import gi
@@ -17,13 +19,14 @@ try:
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
     gi.require_version("Gst", "1.0")
-except ImportError as e:
+except (ImportError, ValueError) as e:
+    # ValueError: introspection data missing or wrong version required.
     raise RuntimeError(
         "GTK4 or GStreamer not installed. Please install them to run this application."
     ) from e
 # re-exported for the whole package
 from gi.repository import (
-    Gdk,
+    Gdk,  # noqa: F401  (re-exported for the package)
     GdkPixbuf,
     Gio,  # noqa: F401
     GLib,  # noqa: F401
@@ -32,20 +35,27 @@ from gi.repository import (
     Pango,  # noqa: F401
 )
 
+log = logging.getLogger(__name__)
+
 # Apply locale settings programmatically
 try:
     locale.setlocale(locale.LC_ALL, "C")
 except locale.Error:
-    logging.getLogger(__name__).warning("Failed to set locale to 'C': %s", sys.exc_info()[1])
+    log.warning("Failed to set locale to 'C': %s", sys.exc_info()[1])
 
-try:
-    from evo_visualizer import EvoConfig, EvoRenderer
+def _module_available(name: str) -> bool:
+    """Cheap import probe: find_spec locates the module without executing it."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
-    EVO_AVAILABLE = True
-except ImportError:
-    EVO_AVAILABLE = False
-    EvoRenderer = None
-    EvoConfig = None
+
+# evo_visualizer is heavy (~400 ms: numpy, OpenGL, ecosystem modules) and is
+# only needed once the Visualizer tab is opened, so consumers import it
+# lazily inside the tab handler instead of eagerly here.
+OPENGL_AVAILABLE = _module_available("OpenGL")
+EVO_AVAILABLE = _module_available("evo_visualizer") and OPENGL_AVAILABLE
 try:
     import numpy as np
 
@@ -63,53 +73,31 @@ except ImportError:
     METADATA_FIXER_AVAILABLE = False
 
 try:
-    from io import BytesIO
-
     import requests
-    from PIL import Image, ImageEnhance
 
     REQUESTS_AVAILABLE = True
-    PIL_AVAILABLE = True
 except ImportError:
     REQUESTS_AVAILABLE = False
-    PIL_AVAILABLE = False
     requests = None
+
+try:
+    import PIL
+    from PIL import Image, ImageEnhance
+
+    PIL_AVAILABLE = True
+    PIL_VERSION = PIL.__version__
+except ImportError:
+    PIL_AVAILABLE = False
+    PIL_VERSION = None
     Image = None
     ImageEnhance = None
-    BytesIO = None
 
 try:
     import mutagen
     from mutagen import File
-    from mutagen.flac import FLAC
-    from mutagen.id3 import ID3
-    from mutagen.mp3 import MP3
-    from mutagen.mp4 import MP4
 except ImportError:
     mutagen = None
     File = None
-    MP3 = None
-    ID3 = None
-    FLAC = None
-    MP4 = None
-
-
-def get_default_screen_size() -> tuple[int, int] | None:
-    """Return (width, height) of the default display's bounding box."""
-    display = Gdk.Display.get_default()
-    if display and hasattr(display, "get_geometry"):
-        geometry = display.get_geometry()
-        if geometry and geometry.width > 0 and geometry.height > 0:
-            return geometry.width, geometry.height
-    return None
-
-
-def require_visualizer_runtime() -> None:
-    """Exit early when numpy is required for a visualizer entry point."""
-    if not NUMPY_AVAILABLE and any(
-        name in sys.argv[0].lower() for name in ("visualizer", "projectm")
-    ):
-        sys.exit(1)
 
 
 COVER_ART_DEPENDENCIES = {}
@@ -121,7 +109,7 @@ COVER_ART_DEPENDENCIES["requests"] = {
 
 COVER_ART_DEPENDENCIES["pillow"] = {
     "available": PIL_AVAILABLE,
-    "version": getattr(Image, "__version__", None) if PIL_AVAILABLE else None,
+    "version": PIL_VERSION,
 }
 
 if mutagen is not None:
@@ -147,8 +135,4 @@ COVER_ART_DEPENDENCIES["gdkpixbuf"] = {
 }
 
 COVER_DOWNLOAD_AVAILABLE = REQUESTS_AVAILABLE and PIL_AVAILABLE
-COVER_ART_AVAILABLE = (
-    COVER_DOWNLOAD_AVAILABLE
-    and COVER_ART_DEPENDENCIES["gtk"]["available"]
-    and COVER_ART_DEPENDENCIES["gdkpixbuf"]["available"]
-)
+

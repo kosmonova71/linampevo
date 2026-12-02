@@ -53,6 +53,26 @@ class PlaylistItem:
         # with older playlist formats that may contain extra fields like 'artist'
         known_fields = cls.__dataclass_fields__.keys()
         filtered_data = {k: v for k, v in item_data.items() if k in known_fields}
+        # Playlist files are user-editable; coerce types so a corrupt entry
+        # can't crash update_statistics or the playlist store later.
+        path = filtered_data.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Playlist item 'path' must be a non-empty string")
+        for key in ("title", "cover_art_path", "id"):
+            value = filtered_data.get(key)
+            if value is not None and not isinstance(value, str):
+                filtered_data[key] = str(value)
+        duration = filtered_data.get("duration", 0)
+        if isinstance(duration, (bool, int, float)):
+            duration = int(duration)
+        elif isinstance(duration, str):
+            try:
+                duration = int(float(duration))
+            except ValueError:
+                duration = 0
+        else:
+            duration = 0
+        filtered_data["duration"] = max(0, duration)
         return cls(**filtered_data)
 
     def exists(self) -> bool:

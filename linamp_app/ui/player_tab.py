@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import threading
-
 from ..deps import GLib, Gst, Gtk, Pango
-from ..deps import get_default_screen_size as _get_default_screen_size
 from .widgets import CoverArtWidget
 
 
@@ -13,10 +10,6 @@ class PlayerTab(Gtk.Box):
     def __init__(self, player):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.player = player
-        self.render_lock = threading.RLock()
-        self._frame_counter = 0
-        self._last_beat_time = 0
-        self._beat_times = []
         self.add_css_class("player-tab")
         self.set_spacing(8)
         self.set_margin_top(8)
@@ -51,8 +44,13 @@ class PlayerTab(Gtk.Box):
         self.progress.set_size_request(-1, 20)
         self.progress.add_css_class("seek-bar")
         self.progress.set_draw_value(False)
+        self._seeking = False
+        self._last_seek_time = 0.0
+        self.progress.connect("value-changed", self.on_progress_value_changed)
         self.progress_controller = Gtk.GestureClick()
         self.progress_controller.connect("pressed", self.on_progress_pressed)
+        self.progress_controller.connect("released", self.on_progress_released)
+        self.progress_controller.connect("cancel", self.on_progress_cancel)
         self.progress.add_controller(self.progress_controller)
         info_box.append(self.progress)
         main_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -121,7 +119,39 @@ class PlayerTab(Gtk.Box):
         self.volume_label.add_css_class("volume-label")
         self.volume_label.set_size_request(35, -1)
         vol_row.append(self.volume_label)
+        fade_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        fade_row.set_halign(Gtk.Align.CENTER)
+        fade_label = Gtk.Label(label="Crossfade")
+        fade_label.add_css_class("volume-label")
+        fade_row.append(fade_label)
+        fade_adjustment = Gtk.Adjustment(
+            value=0.0, lower=0.0, upper=30.0, step_increment=0.5, page_increment=1.0, page_size=0
+        )
+        self.crossfade_spin = Gtk.SpinButton(adjustment=fade_adjustment)
+        self.crossfade_spin.set_size_request(90, -1)
+        self.crossfade_spin.set_tooltip_text(
+            "Seconds of overlap between tracks (0 = gap)"
+        )
+        saved_fade = getattr(getattr(self.player, "settings", None), "crossfade_seconds", 0.0)
+        try:
+            self.crossfade_spin.set_value(float(saved_fade))
+        except (TypeError, ValueError):
+            pass
+        self.crossfade_spin.connect("value-changed", self.on_crossfade_changed)
+        fade_row.append(self.crossfade_spin)
+        fade_unit = Gtk.Label(label="s")
+        fade_unit.add_css_class("volume-label")
+        fade_row.append(fade_unit)
         self.update_playback_state(False)
+
+    def on_crossfade_changed(self, spin):
+        settings = getattr(self.player, "settings", None)
+        if settings is None:
+            return
+        settings.crossfade_seconds = float(spin.get_value())
+        schedule = getattr(self.player, "_schedule_settings_save", None)
+        if schedule is not None:
+            schedule()
 
     def _create_volume_button(self):
         button = Gtk.Button()
@@ -129,6 +159,10 @@ class PlayerTab(Gtk.Box):
         button.set_tooltip_text("Mute/Unmute (M)")
         button.set_size_request(32, 28)
         button.connect("clicked", self.player.on_mute_toggle)
+        # Assign before updating the icon: _update_volume_button_icon guards
+        # on self.volume_button existing, so calling it here without the
+        # assignment left the button with no child (blank speaker icon).
+        self.volume_button = button
         self._update_volume_button_icon()
         return button
 
@@ -136,14 +170,17 @@ class PlayerTab(Gtk.Box):
         if not hasattr(self, "volume_button") or not hasattr(self, "player") or not self.player:
             return
         player_obj = self.player.player if hasattr(self.player, "player") else self.player
-        if not hasattr(player_obj, "get_property"):
-            return
-        current_volume = player_obj.get_property("volume")
+        current_volume = None
+        if player_obj is not None and hasattr(player_obj, "get_property"):
+            try:
+                current_volume = player_obj.get_property("volume")
+            except Exception:
+                current_volume = None
         if current_volume == 0 or getattr(self.player, "_is_muted", False):
             icon_name = "audio-volume-muted-symbolic"
-        elif current_volume < 0.3:
+        elif current_volume is not None and current_volume < 0.3:
             icon_name = "audio-volume-low-symbolic"
-        elif current_volume < 0.7:
+        elif current_volume is not None and current_volume < 0.7:
             icon_name = "audio-volume-medium-symbolic"
         else:
             icon_name = "audio-volume-high-symbolic"
@@ -171,55 +208,58 @@ class PlayerTab(Gtk.Box):
             self.pause_btn.set_visible(False)
             self.remove_css_class("playing")
 
-    def on_progress_pressed(self, gesture, n_press, x, y):
-        width = self.progress.get_width()
-        ratio = x / width if width > 0 else 0
+    def _seek_to_ratio(self, ratio: float) -> None:
         ratio = max(0.0, min(1.0, ratio))
         player_obj = self.player
         if hasattr(player_obj, "player"):
             player_obj = player_obj.player
-        duration = player_obj.query_duration(Gst.Format.TIME)[1]
-        if duration > 0:
-            seek_time = int(ratio * duration)
-            player_obj.seek(
-                1.0,
-                Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                Gst.SeekType.SET,
-                seek_time,
-                Gst.SeekType.NONE,
-                0,
-            )
+        # During a crossfade the progress bar reports the incoming track's
+        # position, so seeks must target the incoming playbin too.
+        xf = getattr(self.player, "_crossfade", None)
+        if xf is not None and xf.get("in") is not None:
+            player_obj = xf["in"]
+        if player_obj is None or not hasattr(player_obj, "query_duration"):
+            return
+        ok, duration = player_obj.query_duration(Gst.Format.TIME)
+        if not ok or duration <= 0:
+            return
+        seek_time = int(ratio * duration)
+        player_obj.seek(
+            1.0,
+            Gst.Format.TIME,
+            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            Gst.SeekType.SET,
+            seek_time,
+            Gst.SeekType.NONE,
+            0,
+        )
 
-    def update_track_info(self, title, artist="", album=""):
-        if not title:
-            title = "No track playing"
-            artist = ""
-        screen_size = _get_default_screen_size()
-        if screen_size is not None:
-            screen_width, screen_height = screen_size
-            if hasattr(self, "get_surface") and self.get_surface():
-                x, y = self.get_surface().get_position()
-                max_x = screen_width - 450
-                max_y = screen_height - 350
-                if x > max_x or y > max_y or x < 0 or y < 0:
-                    new_x = max(50, min(x, max_x))
-                    new_y = max(50, min(y, max_y))
-                    self.move(new_x, new_y)
-        if artist and album:
-            info_text = (
-                f"<b>{GLib.markup_escape_text(title)}</b>\n"
-                f"<small>{GLib.markup_escape_text(artist)} • {GLib.markup_escape_text(album)}</small>"
-            )
-        elif artist:
-            info_text = (
-                f"<b>{GLib.markup_escape_text(title)}</b>\n"
-                f"<small>{GLib.markup_escape_text(artist)}</small>"
-            )
-        else:
-            info_text = f"<b>{GLib.markup_escape_text(title)}</b>"
-        self.track_label.set_markup(info_text)
-        self.track_label.set_tooltip_text(f"{title}\n{artist}{' • ' + album if album else ''}")
-        window = self.get_root()
-        if window:
-            window.set_title(f"{title} - LinAmp")
+    def on_progress_pressed(self, gesture, n_press, x, y):
+        width = self.progress.get_width()
+        ratio = x / width if width > 0 else 0
+        self._seeking = True
+        self._last_seek_time = 0.0
+        self._seek_to_ratio(ratio)
+
+    def on_progress_released(self, gesture, n_press, x, y):
+        self._seeking = False
+        width = self.progress.get_width()
+        ratio = x / width if width > 0 else self.progress.get_value() / 100.0
+        self._seek_to_ratio(ratio)
+
+    def on_progress_cancel(self, gesture, sequence):
+        self._seeking = False
+
+    def on_progress_value_changed(self, scale):
+        # While the user drags the thumb, scrub the position (throttled);
+        # programmatic updates from update_display leave _seeking False.
+        if not self._seeking:
+            return
+        now = GLib.get_monotonic_time() / 1_000_000.0
+        if now - self._last_seek_time < 0.12:
+            return
+        self._last_seek_time = now
+        self._seek_to_ratio(scale.get_value() / 100.0)
+
+
+
