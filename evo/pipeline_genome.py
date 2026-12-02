@@ -1134,9 +1134,14 @@ class PipelineGenome(GenomeBase):
     def distance(self, other: PipelineGenome) -> float:
         d = 0.0
         n = 0
-        mine_types = [p.pass_type for p in self.passes]
-        theirs_types = [p.pass_type for p in other.passes]
-        d += len(set(mine_types) ^ set(theirs_types))
+        mine_types = {p.pass_type for p in self.passes}
+        theirs_types = {p.pass_type for p in other.passes}
+        union = mine_types | theirs_types
+        # Jaccard-style pass-type distance, bounded to 0..1: the raw symmetric
+        # difference can exceed 1 (one entry per differing type) while n only
+        # counts this as a single term, which pushed distance() past its 0..1
+        # contract.
+        d += (len(mine_types ^ theirs_types) / len(union)) if union else 0.0
         n += 1
 
         for i in range(max(len(self.passes), len(other.passes))):
@@ -1178,8 +1183,16 @@ class PipelineGenome(GenomeBase):
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PipelineGenome:
         g = cls()
-        g.passes = [PassGenome.from_dict(p) for p in data.get("passes", [])]
-        g.global_params = dict(data.get("global_params", g.global_params))
+        passes_data = data.get("passes")
+        g.passes = (
+            [PassGenome.from_dict(p) for p in passes_data if isinstance(p, dict)]
+            if isinstance(passes_data, list)
+            else []
+        )
+        global_params = data.get("global_params")
+        g.global_params = (
+            dict(global_params) if isinstance(global_params, dict) else dict(g.global_params)
+        )
         g.lineage = data.get("_lineage", g.lineage or str(uuid.uuid4())[:8])
         g.generation = int(data.get("_generation", 0))
         obj_data = data.get("_objectives", data.get("_fitness"))

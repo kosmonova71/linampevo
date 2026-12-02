@@ -77,7 +77,16 @@ class ModuleSourceCache:
             raw = json.dumps(params, sort_keys=True, default=str).encode()
             return hashlib.sha256(raw).hexdigest()[:16]
         except (TypeError, ValueError):
-            return "fallback"
+            # Unserializable params must not share one cache key — distinct
+            # param sets would collide and return the wrong module sections.
+            # Sort by stringified key so mixed-type values can't raise.
+            try:
+                raw = repr(
+                    sorted(params.items(), key=lambda kv: str(kv[0]))
+                ).encode()
+            except Exception:
+                raw = repr(params).encode()
+            return hashlib.sha256(raw).hexdigest()[:16]
 
     def key_for(self, category: str, name: str, params: dict[str, Any] | None = None) -> ModuleKey:
         """Build a stable cache key for a module."""

@@ -191,7 +191,7 @@ class ShaderAssembler:
         fb_sections = self._obtain_sections(
             "feedback",
             genome.feedback_mode,
-            genome.field_params,
+            genome.feedback_params,
             fingerprint=fingerprint,
         )
         if fb_sections is not None:
@@ -211,6 +211,7 @@ class ShaderAssembler:
 
         # 7. Animation module (Milkdrop-style per-frame animation)
         anim_params = getattr(genome, "animation", {})
+        has_anim = False
         if anim_params:
             anim_sections = self._obtain_sections(
                 "animation",
@@ -220,6 +221,13 @@ class ShaderAssembler:
             )
             if anim_sections is not None:
                 all_sections.merge(anim_sections)
+                has_anim = True
+        if not has_anim:
+            # The template calls apply_anim_transform unconditionally;
+            # without an animation module provide an identity fallback.
+            all_sections.header += (
+                "vec2 apply_anim_transform(vec2 uv) { return uv; }\n"
+            )
 
         # 8. Morphology module (optional)
         morph_sections = ModuleSections()
@@ -309,11 +317,7 @@ class ShaderAssembler:
             regular_col_assign = ""
 
         # Build field evaluation line
-        if is_sdf:
-            field_eval_section = field_call
-        else:
-            # The field call snippet from the module is in field_call
-            field_eval_section = field_call
+        field_eval_section = field_call
 
         # Glow post injection (special handling: uses palette output)
         has_glow = "glow" in genome.post
@@ -354,11 +358,11 @@ bool bad(vec3 c)
 void main() {{
     vec2 uv = v_uv;
     vec2 sample_uv = v_uv;
-    
+
     // Apply Milkdrop-style animation transform
     uv = apply_anim_transform(uv);
     sample_uv = apply_anim_transform(sample_uv);
-    
+
     uv = (uv - 0.5) * vec2(u_resolution.x / u_resolution.y, 1.0);
 
     float t = u_time;

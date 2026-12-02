@@ -622,9 +622,21 @@ class ShaderDiskCache:
             return False
         entry = self._bin_mem.get(key)
         if entry is None:
+            # Fall back to the on-disk copy — binaries written by put_binary
+            # survive restarts, and without this the disk cache is write-only.
+            got = self.get_binary(key)
+            if got is None:
+                return False
+            binary_format, binary_data = got
+        else:
+            binary_format = entry.binary_format
+            binary_data = entry.binary_data
+        if not binary_format or not binary_data:
+            # binary_format 0 means the .json meta was missing/corrupt;
+            # glProgramBinary with format 0 is invalid.
             return False
         try:
-            GL.glProgramBinary(target, entry.binary_format, entry.binary_data)
+            GL.glProgramBinary(target, binary_format, binary_data)
             # Verify link succeeded.
             linked = GL.glGetProgramiv(target, GL.GL_LINK_STATUS)
             return bool(linked)

@@ -31,6 +31,7 @@ import random
 import uuid
 from dataclasses import dataclass
 from dataclasses import field as dc_field
+from typing import ClassVar
 
 from evo.genome_base import GenomeBase
 
@@ -435,39 +436,41 @@ class ModularGenome(GenomeBase):
                 del self.mutations[:-MAX_MUTATION_HISTORY]
 
     def _mutate_replace_module(self) -> str:
+        # Each entry maps the genome attribute to the params dict attribute
+        # that must be reseeded when the module changes (e.g. field_type ->
+        # field_params, particles -> particle_params).
         module_choices = [
-            ("field_type", AVAILABLE_FIELDS, self.field_params, self._default_field_params),
-            ("warp", AVAILABLE_WARPS, self.warp_params, self._default_warp_params),
-            ("palette", AVAILABLE_PALETTES, self.palette_params, self._default_palette_params),
+            ("field_type", "field_params", AVAILABLE_FIELDS, self._default_field_params),
+            ("warp", "warp_params", AVAILABLE_WARPS, self._default_warp_params),
+            ("palette", "palette_params", AVAILABLE_PALETTES, self._default_palette_params),
             (
                 "feedback_mode",
+                "feedback_params",
                 AVAILABLE_FEEDBACK,
-                self.feedback_params,
                 self._default_feedback_params,
             ),
             (
                 "lighting",
+                "lighting_params",
                 ["none", "lighting"],
-                self.lighting_params,
                 self._default_lighting_params,
             ),
-            ("camera", ["none", "camera"], self.camera_params, self._default_camera_params),
+            ("camera", "camera_params", ["none", "camera"], self._default_camera_params),
             (
                 "particles",
+                "particle_params",
                 ["none", "particle"],
-                self.particle_params,
                 self._default_particle_params,
             ),
         ]
-        attr, choices, params, default_fn = random.choice(module_choices)
+        attr, params_attr, choices, default_fn = random.choice(module_choices)
         old = getattr(self, attr)
         new_choices = [c for c in choices if c != old]
         if not new_choices:
             return ""
         new_val = random.choice(new_choices)
         setattr(self, attr, new_val)
-        if params is not None and default_fn is not None:
-            setattr(self, attr + "_params", default_fn())
+        setattr(self, params_attr, default_fn())
         return f"replace:{attr}={new_val}"
 
     def _mutate_duplicate_module(self) -> str:
@@ -496,16 +499,15 @@ class ModularGenome(GenomeBase):
             new_mod = random.choice(available)
             self.post.append(new_mod)
             return f"duplicate:post+{new_mod}"
-        else:
-            if len(target_list) >= 2:
-                return ""
-            module_name = src_name
-            target_list.append(module_name)
-            new_params = copy.deepcopy(src) if src else {}
-            for k in new_params:
-                new_params[k] = float(new_params[k]) * random.uniform(0.8, 1.2)
-            target_params_list.append(new_params)
-            return f"duplicate:{target_name}+{module_name}"
+        if len(target_list) >= 2:
+            return ""
+        module_name = src_name
+        target_list.append(module_name)
+        new_params = copy.deepcopy(src) if src else {}
+        for k in new_params:
+            new_params[k] = float(new_params[k]) * random.uniform(0.8, 1.2)
+        target_params_list.append(new_params)
+        return f"duplicate:{target_name}+{module_name}"
 
     def _mutate_split_module(self) -> str:
         if len(self.post) >= 4:
@@ -520,12 +522,7 @@ class ModularGenome(GenomeBase):
             return ""
         new_mod = random.choice(available)
         self.post.append(new_mod)
-        if True:
-            split_params = copy.deepcopy(self.post_params)
-            for k in split_params:
-                split_params[k] = float(split_params[k]) * random.uniform(0.5, 0.8)
-            return f"split:{removed}->{new_mod}"
-        return f"split:post+{new_mod}"
+        return f"split:{removed}->{new_mod}"
 
     def _mutate_fuse_modules(self) -> str:
         if len(self.post) <= 1:
@@ -539,11 +536,10 @@ class ModularGenome(GenomeBase):
         if random.random() < 0.5:
             removed = self.post.pop(max(idx_a, idx_b))
             return f"fuse:{name_a}+{name_b}={removed}"
-        else:
-            kept = random.choice([name_a, name_b])
-            self.post[idx_a] = kept
-            removed = self.post.pop(idx_b)
-            return f"fuse:{name_a}+{name_b}={kept}"
+        kept = random.choice([name_a, name_b])
+        self.post[idx_a] = kept
+        removed = self.post.pop(idx_b)
+        return f"fuse:{name_a}+{name_b}={kept}"
 
     def _mutate_invent_module(self) -> str:
         module_choices = [
@@ -737,7 +733,10 @@ class ModularGenome(GenomeBase):
         for attr in anim_attrs:
             setattr(g, attr, getattr(self, attr))
 
-        g.fitness = self.fitness
+        g._objectives = copy.deepcopy(self._objectives)
+        g.age = self.age
+        g.lifespan = self.lifespan
+        g._window_size = self._window_size
         g.mutations = list(self.mutations)
         g._strength = self._strength
         g._recent_accepts = list(self._recent_accepts)
@@ -751,16 +750,11 @@ class ModularGenome(GenomeBase):
         mutation history, which churn every generation and would defeat the
         cache (forcing recompiles and eviction leaks).
         """
-        anim_keys = [
-            "anim_zoom", "anim_rot", "anim_cx", "anim_cy", "anim_dx", "anim_dy",
-            "anim_sx", "anim_sy", "anim_warp", "anim_wave_r", "anim_wave_g",
-            "anim_wave_b", "anim_wave_x", "anim_wave_y", "anim_ob_size",
-            "anim_ob_r", "anim_ob_g", "anim_ob_b", "anim_ob_a", "anim_ib_size",
-            "anim_ib_r", "anim_ib_g", "anim_ib_b", "anim_ib_a", "anim_mv_x",
-            "anim_mv_y", "anim_mv_l", "anim_mv_r", "anim_mv_g", "anim_mv_b",
-            "anim_mv_a", "anim_smooth_zoom", "anim_smooth_rot", "anim_smooth_cx",
-            "anim_smooth_cy", "anim_smooth_warp", "anim_smooth_wave",
-        ]
+        # Animation values are runtime uniforms (see get_animation_uniforms /
+        # AnimationModule) and never change the generated GLSL source, so they
+        # must NOT be part of the signature: update_animation() mutates them
+        # every frame, and including them would bust ShaderCache / the disk
+        # shader cache on every frame and force a recompile per frame.
         return {
             "field_type": self.field_type,
             "warp": self.warp,
@@ -778,21 +772,25 @@ class ModularGenome(GenomeBase):
             "camera_params": dict(self.camera_params),
             "particle_params": dict(self.particle_params),
             "post_params": dict(self.post_params),
-            "animation": {k: getattr(self, k, 0) for k in anim_keys},
         }
 
+    # Animation parameters that may be restored from a serialised dict.
+    # Whitelisted: preset files are untrusted input, so from_dict must not
+    # setattr arbitrary keys onto the genome.
+    _ANIMATION_KEYS: ClassVar[list[str]] = [
+        "anim_zoom", "anim_rot", "anim_cx", "anim_cy", "anim_dx", "anim_dy",
+        "anim_sx", "anim_sy", "anim_warp", "anim_wave_r", "anim_wave_g",
+        "anim_wave_b", "anim_wave_x", "anim_wave_y", "anim_ob_size",
+        "anim_ob_r", "anim_ob_g", "anim_ob_b", "anim_ob_a", "anim_ib_size",
+        "anim_ib_r", "anim_ib_g", "anim_ib_b", "anim_ib_a", "anim_mv_x",
+        "anim_mv_y", "anim_mv_l", "anim_mv_r", "anim_mv_g", "anim_mv_b",
+        "anim_mv_a", "anim_zoom_target", "anim_rot_target", "anim_cx_target",
+        "anim_cy_target", "anim_warp_target", "anim_smooth_zoom", "anim_smooth_rot",
+        "anim_smooth_cx", "anim_smooth_cy", "anim_smooth_warp", "anim_smooth_wave",
+    ]
+
     def to_dict(self) -> dict:
-        anim_keys = [
-            "anim_zoom", "anim_rot", "anim_cx", "anim_cy", "anim_dx", "anim_dy",
-            "anim_sx", "anim_sy", "anim_warp", "anim_wave_r", "anim_wave_g",
-            "anim_wave_b", "anim_wave_x", "anim_wave_y", "anim_ob_size",
-            "anim_ob_r", "anim_ob_g", "anim_ob_b", "anim_ob_a", "anim_ib_size",
-            "anim_ib_r", "anim_ib_g", "anim_ib_b", "anim_ib_a", "anim_mv_x",
-            "anim_mv_y", "anim_mv_l", "anim_mv_r", "anim_mv_g", "anim_mv_b",
-            "anim_mv_a", "anim_zoom_target", "anim_rot_target", "anim_cx_target",
-            "anim_cy_target", "anim_warp_target", "anim_smooth_zoom", "anim_smooth_rot",
-            "anim_smooth_cx", "anim_smooth_cy", "anim_smooth_warp", "anim_smooth_wave",
-        ]
+        anim_keys = self._ANIMATION_KEYS
         return {
             "field": self.field_type,
             "warp": self.warp,
@@ -810,13 +808,38 @@ class ModularGenome(GenomeBase):
             "camera_params": copy.deepcopy(self.camera_params),
             "particle_params": copy.deepcopy(self.particle_params),
             "post_params": copy.deepcopy(self.post_params),
+            "extra_fields": list(self.extra_fields),
+            "extra_warps": list(self.extra_warps),
+            "extra_palettes": list(self.extra_palettes),
+            "extra_feedbacks": list(self.extra_feedbacks),
+            "extra_field_params": copy.deepcopy(self.extra_field_params),
+            "extra_warp_params": copy.deepcopy(self.extra_warp_params),
+            "extra_palette_params": copy.deepcopy(self.extra_palette_params),
+            "extra_feedback_params": copy.deepcopy(self.extra_feedback_params),
             "animation": {k: getattr(self, k) for k in anim_keys},
             "_lineage": self.lineage,
             "_generation": self.generation,
             "_fitness": self.fitness,
+            "_objectives": copy.deepcopy(self._objectives),
             "_parent_id": self.parent_id,
             "_mutations": list(self.mutations),
+            "_age": self.age,
+            "_lifespan": self.lifespan,
         }
+
+    @staticmethod
+    def _dict_or(value, default):
+        return copy.deepcopy(value) if isinstance(value, dict) else copy.deepcopy(default)
+
+    @staticmethod
+    def _dict_list_or(value, default):
+        if isinstance(value, list):
+            return [copy.deepcopy(v) for v in value]
+        return copy.deepcopy(default)
+
+    @staticmethod
+    def _list_or(value, default):
+        return list(value) if isinstance(value, list) else list(default)
 
     def from_dict(self, data: dict) -> None:
         # Backward compatible: accept both "field" and "field_type"
@@ -827,36 +850,67 @@ class ModularGenome(GenomeBase):
         self.lighting = data.get("lighting", "none")
         self.camera = data.get("camera", "none")
         self.particles = data.get("particles", "none")
-        self.post = list(data.get("post", ["glow"]))
-        self.field_params = copy.deepcopy(data.get("field_params", self._default_field_params()))
-        self.warp_params = copy.deepcopy(
-            data.get("warp_params", self._default_warp_params())
+        self.post = self._list_or(data.get("post"), ["glow"])
+        self.field_params = self._dict_or(
+            data.get("field_params"), self._default_field_params()
         )
-        self.palette_params = copy.deepcopy(
-            data.get("palette_params", self._default_palette_params())
+        self.warp_params = self._dict_or(
+            data.get("warp_params"), self._default_warp_params()
         )
-        self.feedback_params = copy.deepcopy(
-            data.get("feedback_params", self._default_feedback_params())
+        self.palette_params = self._dict_or(
+            data.get("palette_params"), self._default_palette_params()
         )
-        self.lighting_params = copy.deepcopy(
-            data.get("lighting_params", self._default_lighting_params())
+        self.feedback_params = self._dict_or(
+            data.get("feedback_params"), self._default_feedback_params()
         )
-        self.camera_params = copy.deepcopy(
-            data.get("camera_params", self._default_camera_params())
+        self.lighting_params = self._dict_or(
+            data.get("lighting_params"), self._default_lighting_params()
         )
-        self.particle_params = copy.deepcopy(
-            data.get("particle_params", self._default_particle_params())
+        self.camera_params = self._dict_or(
+            data.get("camera_params"), self._default_camera_params()
         )
-        self.post_params = copy.deepcopy(data.get("post_params", self._default_post_params()))
+        self.particle_params = self._dict_or(
+            data.get("particle_params"), self._default_particle_params()
+        )
+        self.post_params = self._dict_or(
+            data.get("post_params"), self._default_post_params()
+        )
+        self.extra_fields = self._list_or(data.get("extra_fields"), self.extra_fields)
+        self.extra_warps = self._list_or(data.get("extra_warps"), self.extra_warps)
+        self.extra_palettes = self._list_or(data.get("extra_palettes"), self.extra_palettes)
+        self.extra_feedbacks = self._list_or(
+            data.get("extra_feedbacks"), self.extra_feedbacks
+        )
+        self.extra_field_params = self._dict_list_or(
+            data.get("extra_field_params"), self.extra_field_params
+        )
+        self.extra_warp_params = self._dict_list_or(
+            data.get("extra_warp_params"), self.extra_warp_params
+        )
+        self.extra_palette_params = self._dict_list_or(
+            data.get("extra_palette_params"), self.extra_palette_params
+        )
+        self.extra_feedback_params = self._dict_list_or(
+            data.get("extra_feedback_params"), self.extra_feedback_params
+        )
 
-        # Animation parameters
+        # Animation parameters — only whitelisted keys may be restored.
         anim_data = data.get("animation", {})
-        for k, v in anim_data.items():
-            setattr(self, k, v)
+        if isinstance(anim_data, dict):
+            for k in self._ANIMATION_KEYS:
+                if k in anim_data:
+                    setattr(self, k, anim_data[k])
 
         self.lineage = data.get("_lineage", self.lineage or str(uuid.uuid4())[:8])
         self.generation = int(data.get("_generation", 0))
         self.fitness = float(data.get("_fitness", 0.0))
+        # Restore the full multi-objective vector after _fitness (which only
+        # stores the scalar-derived default objectives).
+        objectives = data.get("_objectives")
+        if isinstance(objectives, dict):
+            self._objectives = copy.deepcopy(objectives)
+        self.age = int(data.get("_age", self.age))
+        self.lifespan = int(data.get("_lifespan", self.lifespan))
         self.parent_id = data.get("_parent_id")
         self.mutations = list(data.get("_mutations", []))[-MAX_MUTATION_HISTORY:]
 
@@ -899,7 +953,10 @@ class ModularGenome(GenomeBase):
                 d += 1.0
             n += 1
 
-        d += len(set(self.post) ^ set(other.post))
+        post_union = set(self.post) | set(other.post)
+        # Jaccard-style post-set distance, bounded to 0..1: the raw symmetric
+        # difference can exceed 1 while n only counts this as a single term.
+        d += (len(set(self.post) ^ set(other.post)) / len(post_union)) if post_union else 0.0
         n += 1
 
         mine = self._all_params()

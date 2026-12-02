@@ -104,7 +104,7 @@ class GenomeBase(abc.ABC):
         ratio = self.age / self.lifespan
         if ratio < 0.25:
             return 2.5
-        elif ratio < 0.75:
+        if ratio < 0.75:
             return 0.3
         return 4.0
 
@@ -170,6 +170,11 @@ class ShaderCache:
         self.on_evict = on_evict
         self._protected: int | None = None
         self._evictions = 0
+        # Memoized signature->key hashes. Genomes with a memoized
+        # ``shader_signature()`` return the same dict object until their
+        # phenotype changes, so ``id(sig)`` is a stable memo key; the strong
+        # reference keeps the id from being recycled by a different dict.
+        self._key_memo: dict[int, tuple] = {}
 
     def protect(self, program: int | None) -> None:
         """Mark ``program`` as currently bound so eviction must skip it."""
@@ -193,7 +198,15 @@ class ShaderCache:
         try:
             sig_factory = getattr(genome, "shader_signature", None)
             if sig_factory is not None:
-                return hash(json_dumps(sig_factory()))
+                sig = sig_factory()
+                memo = self._key_memo.get(id(sig))
+                if memo is not None and memo[0] is sig:
+                    return memo[1]
+                key = hash(json_dumps(sig))
+                self._key_memo[id(sig)] = (sig, key)
+                if len(self._key_memo) > 256:
+                    self._key_memo.clear()
+                return key
             return hash(json_dumps(genome.to_dict()))
         except TypeError:
             return id(genome)
