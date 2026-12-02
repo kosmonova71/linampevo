@@ -1,0 +1,2 @@
+[console_scripts]
+linamp = linamp:main

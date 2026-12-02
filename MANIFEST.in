@@ -1,0 +1,4 @@
+# Runtime assets live inside the linamp_data package so they ship in both
+# sdists and wheels as package data.
+graft linamp_data
+recursive-include evo *.glsl *.vert *.frag

@@ -1,52 +1,41 @@
 #!/usr/bin/env python3
 
-"""LinAmp -- XMMS-style GTK4 music player launcher."""
+"""LinAmp GTK4 music player launcher."""
 
 from __future__ import annotations
 
+import importlib
 import sys
-from pathlib import Path
-
-# Make the application package importable regardless of the
-# directory from which this launcher is executed.
-APP_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(APP_DIR))
-
-try:
-    from linamp_app.deps import require_visualizer_runtime
-except Exception as exc:
-    print(
-        f"LinAmp: failed to import dependency checker: {exc}",
-        file=sys.stderr,
-    )
-    raise
-
-try:
-    require_visualizer_runtime()
-except Exception as exc:
-    print(
-        f"LinAmp: visualizer runtime check failed: {exc}",
-        file=sys.stderr,
-    )
-    raise
-
-try:
-    from linamp_app.app import main
-except Exception as exc:
-    print(
-        f"LinAmp: failed to import application: {exc}",
-        file=sys.stderr,
-    )
-    raise
 
 
-if __name__ == "__main__":
+def _import_or_die(module: str, label: str):
+    """Import ``module`` and report a fatal error with context on failure."""
     try:
-        sys.exit(main())
+        return importlib.import_module(module)
+    except Exception as exc:
+        print(f"LinAmp: failed to {label}: {exc}", file=sys.stderr)
+        raise
+
+
+def main() -> int:
+    """Console-script entry point; all heavy imports happen here so that
+    ``import linamp`` has no side effects."""
+    try:
+        _import_or_die("linamp_app.deps", "import dependency checker")
+        _app_main = _import_or_die("linamp_app.app", "import application").main
+    except Exception:
+        return 1
+
+    try:
+        return _app_main()
     except KeyboardInterrupt:
         print("\nLinAmp: interrupted.", file=sys.stderr)
-        sys.exit(130)
+        return 130
     except Exception:
         # Deliberately preserve the complete traceback during development.
         print("LinAmp: fatal application error:", file=sys.stderr)
         raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())

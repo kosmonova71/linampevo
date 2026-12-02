@@ -3,7 +3,7 @@
 Metadata Fixer Module
 
 This module provides functionality to fix metadata tags in audio files.
-It's designed to work with the linamp_xmms application.
+It's designed to work with the LinAmp application.
 """
 
 import logging
@@ -13,12 +13,20 @@ from dataclasses import dataclass
 from typing import Any
 
 try:
-    from mutagen import File
+    from mutagen import File, MutagenError
     from mutagen.id3 import ID3NoHeaderError
+    from mutagen.mp4 import MP4 as _MP4
 
     MUTAGEN_AVAILABLE = True
 except ImportError:
     MUTAGEN_AVAILABLE = False
+    MutagenError = None  # type: ignore[assignment]
+    _MP4 = None
+
+# mutagen.MutagenError (e.g. corrupt files) is not an OSError; include it so
+# one bad file can't abort a whole batch.
+_MUTAGEN_ERRORS = (MutagenError,) if MUTAGEN_AVAILABLE else ()
+_FIX_ERRORS = (OSError, ValueError, TypeError, RuntimeError, *_MUTAGEN_ERRORS)
 
 
 @dataclass
@@ -67,7 +75,7 @@ class MetadataFixer:
                 try:
                     result = future.result()
                     results.append(result)
-                except (OSError, ValueError, TypeError, RuntimeError) as e:
+                except _FIX_ERRORS as e:
                     error_result = FixResult(
                         file_path=path, success=False, message=f"Thread error: {e!s}"
                     )
@@ -113,7 +121,7 @@ class MetadataFixer:
                 new_metadata=new_metadata,
             )
 
-        except (OSError, ValueError, TypeError, RuntimeError) as e:
+        except _FIX_ERRORS as e:
             return FixResult(file_path=file_path, success=False, message=f"Error: {e!s}")
 
     def _get_metadata(self, file_path: str) -> dict | None:
@@ -135,7 +143,7 @@ class MetadataFixer:
                         metadata[key] = str(value)
 
             return metadata
-        except (OSError, ValueError, TypeError, RuntimeError):
+        except _FIX_ERRORS:
             return None
 
     def _fix_from_filename(self, file_path: str) -> tuple[bool, str]:
@@ -169,27 +177,36 @@ class MetadataFixer:
             if audio_file.tags is None:
                 audio_file.add_tags()
 
-            # Common tag mappings
-            tag_mappings = {
-                "TPE1": artist,  # Artist
-                "TIT2": title,  # Title
-                "TITLE": title,  # Title (for other formats)
-                "ARTIST": artist,  # Artist (for other formats)
-            }
+            # Common tag mappings; MP4 uses its own atom keys.
+            tag_mappings = [
+                ("TPE1", artist),  # Artist (ID3)
+                ("TIT2", title),  # Title (ID3)
+                ("TITLE", title),  # Vorbis comment / generic
+                ("ARTIST", artist),
+            ]
+            if _MP4 is not None and isinstance(audio_file, _MP4):
+                tag_mappings += [
+                    ("\xa9ART", artist),
+                    ("\xa9nam", title),
+                ]
 
-            for tag, value in tag_mappings.items():
+            written = False
+            for tag, value in tag_mappings:
                 if value:  # Only set non-empty values
                     try:
                         audio_file.tags[tag] = value
-                    except KeyError:
+                        written = True
+                    except (KeyError, TypeError):
                         pass  # Skip tags that can't be set
 
+            if not written:
+                return False, "No supported tag format for this file"
             audio_file.save()
             return True, f"Fixed metadata: {artist} - {title}"
 
         except ID3NoHeaderError:
             return False, "No ID3 header found"
-        except (OSError, ValueError, TypeError, RuntimeError) as e:
+        except _FIX_ERRORS as e:
             return False, f"Error fixing metadata: {e!s}"
 
     def _auto_fix(self, file_path: str) -> tuple[bool, str]:

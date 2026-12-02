@@ -31,6 +31,5 @@
   "last_played_position": 112.235235,
   "show_cover_art": true,
   "cover_art_size": 650,
-  "cover_art_shape": "square",
-  "milkdrop_auto_switch": true
+  "cover_art_shape": "square"
 }
