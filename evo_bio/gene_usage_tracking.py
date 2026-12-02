@@ -175,7 +175,7 @@ class GeneUsageTracker:
         return sum(vals) / max(len(vals), 1)
 
     def summary(self, top_k: int = 10) -> dict:
-        counts: dict[GeneStatus, int] = {s: 0 for s in GeneStatus}
+        counts: dict[GeneStatus, int] = dict.fromkeys(GeneStatus, 0)
         for name in self._records:
             counts[self.status(name)] += 1
         top_protected = sorted(

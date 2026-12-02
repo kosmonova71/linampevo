@@ -117,7 +117,7 @@ class MusicDNA:
         b = other.feature_vector()
         if len(a) != len(b):
             return 0.0
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
         mag_a = math.sqrt(sum(x * x for x in a)) or 1.0
         mag_b = math.sqrt(sum(x * x for x in b)) or 1.0
         return dot / (mag_a * mag_b)
@@ -341,7 +341,8 @@ class AudioAnalyzer:
         recent = self._energy_history[-32:]
         if not recent:
             return 0.5
-        return _clamp01((max(recent) - min(recent)) / max(max(recent), 0.01))
+        hi = max(recent)
+        return _clamp01((hi - min(recent)) / max(hi, 0.01))
 
     def _beat_strength(self, beat: float, now: float) -> float:
         self._beat_history.append(beat)

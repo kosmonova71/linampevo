@@ -45,10 +45,13 @@ class MusicSignature:
         bass = _clamp01(float(audio.get("bass", 0.0)))
         mid = _clamp01(float(audio.get("mid", 0.0)))
         treble = _clamp01(float(audio.get("treb", audio.get("treble", 0.0))))
-        energy = _clamp01(float(audio.get("energy", bass * 0.5 + mid * 0.3 + treble * 0.2)))
+        raw_energy = float(audio.get("energy", bass * 0.5 + mid * 0.3 + treble * 0.2))
+        energy = _clamp01(raw_energy)
         beat = _clamp01(float(audio.get("beat", 0.0)))
         tempo = float(audio.get("tempo", 0.0))
-        if energy > 1.2:
+        # Section thresholds use the unclamped energy so "drop" (>1.2) is
+        # reachable; the stored `energy` field remains clamped to 0..1.
+        if raw_energy > 1.2:
             section = "drop"
         elif energy > 0.7:
             section = "buildup"
@@ -150,7 +153,7 @@ class MusicSignature:
         if n == 0:
             return 0.0
         a, b = a[:n], b[:n]
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
         mag_a = math.sqrt(sum(x * x for x in a)) or 1.0
         mag_b = math.sqrt(sum(y * y for y in b)) or 1.0
         return max(0.0, dot / (mag_a * mag_b))

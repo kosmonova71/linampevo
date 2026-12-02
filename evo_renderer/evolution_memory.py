@@ -95,7 +95,9 @@ class MusicSignature:
     def similarity(self, other: MusicSignature) -> float:
         a = self.feature_vector()
         b = other.feature_vector()
-        dot = sum(x * y for x, y in zip(a, b))
+        if len(a) != len(b):
+            return 0.0
+        dot = sum(x * y for x, y in zip(a, b, strict=True))
         mag_a = math.sqrt(sum(x * x for x in a)) or 1.0
         mag_b = math.sqrt(sum(x * x for x in b)) or 1.0
         return dot / (mag_a * mag_b)

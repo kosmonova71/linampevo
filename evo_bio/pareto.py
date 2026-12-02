@@ -226,7 +226,7 @@ class ParetoFront:
         front0 = self.front(0)
         if not front0:
             front0 = list(self._ranks.keys())
-        lookup = {oid: obj for oid, obj in self._entries}
+        lookup = dict(self._entries)
         return max(front0, key=lambda oid: getattr(lookup[oid], key, 0.0))
 
 

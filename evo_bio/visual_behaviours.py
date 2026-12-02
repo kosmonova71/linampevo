@@ -200,7 +200,7 @@ class SchoolBehaviour(VisualBehaviour):
                 ay = self.rng.uniform(-chaos, chaos)
             new_v.append((ax, ay))
 
-        for a, (ax, ay) in zip(self.agents, new_v):
+        for a, (ax, ay) in zip(self.agents, new_v, strict=True):
             a["vx"] = _clamp(a["vx"] + ax * dt * 0.1, -speed, speed)
             a["vy"] = _clamp(a["vy"] + ay * dt * 0.1, -speed, speed)
             a["x"] = (a["x"] + a["vx"] * dt + audio_kick * 0.01) % 1.0
