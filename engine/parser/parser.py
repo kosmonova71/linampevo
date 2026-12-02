@@ -44,13 +44,11 @@ class V9Parser:
 
         # Parse using Python's ast module
         try:
-            tree = ast.parse(code, mode="eval")
-            return tree
+            return ast.parse(code, mode="eval")
         except SyntaxError as e:
             # Try exec mode for statements
             try:
-                tree = ast.parse(code, mode="exec")
-                return tree
+                return ast.parse(code, mode="exec")
             except SyntaxError:
                 raise SyntaxError(f"Failed to parse: {expr}") from e
 
@@ -60,7 +58,9 @@ class V9Parser:
         if isinstance(tree, ast.Expression):
             return tree
         if isinstance(tree, ast.Module) and len(tree.body) == 1:
-            return ast.Expression(tree.body[0].value)
+            stmt = tree.body[0]
+            if isinstance(stmt, ast.Expr):
+                return ast.Expression(stmt.value)
         raise SyntaxError(f"Expected expression, got statement: {expr}")
 
 
@@ -130,7 +130,7 @@ class ASTTransformer(ast.NodeTransformer):
             return ast.Call(
                 func=ast.Name(id="md_band", ctx=ast.Load()), args=[a_above, b_above], keywords=[]
             )
-        elif isinstance(node.op, ast.Or) and len(node.values) == 2:
+        if isinstance(node.op, ast.Or) and len(node.values) == 2:
             a_above = ast.Call(
                 func=ast.Name(id="md_above", ctx=ast.Load()),
                 args=[self.visit(node.values[0]), ast.Constant(value=0.0)],
@@ -158,13 +158,13 @@ class ASTTransformer(ast.NodeTransformer):
                     args=[self.visit(node.left), self.visit(node.comparators[0])],
                     keywords=[],
                 )
-            elif isinstance(op, ast.Lt):
+            if isinstance(op, ast.Lt):
                 return ast.Call(
                     func=ast.Name(id="md_below", ctx=ast.Load()),
                     args=[self.visit(node.left), self.visit(node.comparators[0])],
                     keywords=[],
                 )
-            elif isinstance(op, ast.Eq):
+            if isinstance(op, ast.Eq):
                 return ast.Call(
                     func=ast.Name(id="md_equal", ctx=ast.Load()),
                     args=[self.visit(node.left), self.visit(node.comparators[0])],

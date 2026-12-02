@@ -21,7 +21,7 @@ class SpeciesRecord:
         self.species_id = species_id
         self.representative = representative
         self.members: list[IGenome] = [representative]
-        self.total_fitness: float = 0.0
+        self.total_fitness: float = representative.fitness
         self.count: int = 1
         self.best_fitness: float = representative.fitness
 
@@ -74,16 +74,26 @@ class SpeciesManager:
 
         if best_species is not None and best_dist <= self.distance_threshold:
             species_id = best_species
+            self._genome_to_species[gid] = species_id
+            self._species[species_id].add_member(genome)
         else:
-            species_id = f"sp_{random.randint(10000, 99999)}"
+            # Random IDs can collide; retry until we find a free one rather
+            # than silently overwriting an existing SpeciesRecord.
+            while True:
+                species_id = f"sp_{random.randint(10000, 99999)}"
+                if species_id not in self._species:
+                    break
+            # SpeciesRecord already counts the representative as member #1.
             self._species[species_id] = SpeciesRecord(species_id, genome)
-
-        self._genome_to_species[gid] = species_id
-        self._species[species_id].add_member(genome)
+            self._genome_to_species[gid] = species_id
         return species_id
 
     def record(self, genome: IGenome, fitness: float) -> None:
         """Record a genome observation for species tracking."""
+        try:
+            genome.fitness = float(fitness)
+        except (TypeError, ValueError):
+            pass
         self.classify(genome)
 
     def get_species_summary(self) -> dict[str, int]:
@@ -114,7 +124,11 @@ class SpeciesManager:
             for org in members:
                 if org.fitness > avg_score:
                     for neighbour in members:
-                        if neighbour is org and random.random() < share_prob:
+                        if (
+                            neighbour is not org
+                            and neighbour.fitness < org.fitness
+                            and random.random() < share_prob
+                        ):
                             try:
                                 neighbour_brain = getattr(neighbour, "brain", None)
                                 if neighbour_brain is not None:

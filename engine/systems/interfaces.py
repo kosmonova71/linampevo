@@ -392,7 +392,7 @@ class AudioState:
         self.mid = self.mid * smoothing + raw_mid * (1.0 - smoothing)
         self.treble = self.treble * smoothing + raw_treble * (1.0 - smoothing)
         self.energy = self.bass * 0.5 + self.mid * 0.3 + self.treble * 0.2
-        beat_smoothing = 0.80
+        beat_smoothing = float(levels.get("beat_smoothing", 0.80))
         self.beat = self.beat * beat_smoothing + raw_beat * (1.0 - beat_smoothing)
         self.bass = max(0.0, min(2.0, self.bass))
         self.mid = max(0.0, min(2.0, self.mid))

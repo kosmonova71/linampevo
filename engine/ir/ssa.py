@@ -9,6 +9,7 @@ No recursion, perfect for GPU mapping, enables optimization passes.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 
 
@@ -210,6 +211,10 @@ class IROptimizer:
                         for arg in instr.args
                     ]
                     result = IROptimizer._eval_const(instr.op, arg_values)
+                    # Non-finite results (inf/nan) are not valid GLSL
+                    # literals — keep the runtime instruction instead.
+                    if not math.isfinite(result):
+                        raise ValueError("non-finite constant")
                     out = instr.out
                     const_values[out] = result
                     new_block.emit("const", out, [str(result)])
@@ -235,24 +240,30 @@ class IROptimizer:
         """Evaluate constant operation."""
         if op == "add":
             return args[0] + args[1]
-        elif op == "sub":
+        if op == "sub":
             return args[0] - args[1]
-        elif op == "mul":
+        if op == "mul":
             return args[0] * args[1]
-        elif op == "div":
-            return args[0] / max(abs(args[1]), 1e-6)
-        elif op == "pow":
+        if op == "div":
+            return args[0] / args[1]
+        if op == "pow":
             return args[0] ** args[1]
-        elif op == "mod":
-            return args[0] % max(abs(args[1]), 1e-6)
-        elif op == "sin":
+        if op == "mod":
+            return args[0] % args[1]
+        if op == "sin":
             return __import__("math").sin(args[0])
-        elif op == "cos":
+        if op == "cos":
             return __import__("math").cos(args[0])
-        elif op == "sqrt":
+        if op == "sqrt":
             return __import__("math").sqrt(max(args[0], 0.0))
-        elif op == "abs":
+        if op == "abs":
             return abs(args[0])
+        if op == "bitor":
+            return float(int(args[0]) | int(args[1]))
+        if op == "bitand":
+            return float(int(args[0]) & int(args[1]))
+        if op == "bitxor":
+            return float(int(args[0]) ^ int(args[1]))
         raise ValueError(f"Unknown constant op: {op}")
 
     @staticmethod
@@ -261,23 +272,25 @@ class IROptimizer:
 
         Instructions whose output is never used are removed.
         """
-        # Collect all uses
+        # Backward liveness pass: an instruction is live when its output is
+        # consumed by a live instruction (or it is an assign, i.e. a program
+        # output).  Iterating in reverse makes dead chains collapse
+        # transitively — producers of dead instructions are themselves dead.
+        n = len(block.instructions)
+        keep = [False] * n
         uses: set[str] = set()
-        for instr in block.instructions:
-            for arg in instr.args:
-                if arg.startswith(("t", "c")):  # SSA temps
-                    uses.add(arg)
-
-        # Keep instructions whose output is used
-        new_block = IRBlock()
-        for instr in reversed(block.instructions):
-            if instr.out in uses or instr.op in {"assign"}:
-                new_block.add(instr)
+        for i in range(n - 1, -1, -1):
+            instr = block.instructions[i]
+            if instr.out in uses or instr.op == "assign":
+                keep[i] = True
                 uses.discard(instr.out)
+                for arg in instr.args:
+                    if isinstance(arg, str) and arg.startswith(("t", "c")):
+                        uses.add(arg)
 
-        # Reverse back to original order
-        new_block.instructions = list(reversed(new_block.instructions))
-        return new_block
+        return IRBlock(
+            [instr for instr, k in zip(block.instructions, keep, strict=True) if k]
+        )
 
     @staticmethod
     def common_subexpression_elimination(block: IRBlock) -> IRBlock:
@@ -297,10 +310,11 @@ class IROptimizer:
             key = (instr.op, tuple(instr.args))
 
             if key in expr_map:
-                # Reuse previous result
+                # Reuse previous result.  "assign" (not "const") because the
+                # operand is an SSA variable, not a literal — keeps the
+                # const-means-literal invariant intact.
                 out = expr_map[key]
-                # Rename this instruction's output to previous
-                new_block.add(IRInstruction("const", instr.out, [out]))
+                new_block.add(IRInstruction("assign", instr.out, [out]))
             else:
                 new_block.add(instr)
                 expr_map[key] = instr.out
@@ -315,17 +329,36 @@ class IROptimizer:
         """
         new_block = IRBlock()
 
+        # Constant operands arrive as SSA names (c3, ...) after lowering, so
+        # resolve const instruction values before comparing exponents.
+        consts: dict[str, float] = {}
         for instr in block.instructions:
-            if instr.op == "pow" and instr.args[1] == "2":
-                # x^2 → x*x
-                out = instr.out
-                new_block.emit("mul", out, [instr.args[0], instr.args[0]])
-            elif instr.op == "pow" and instr.args[1] == "0.5":
-                # x^0.5 → sqrt(x)
-                out = instr.out
-                new_block.emit("call:sqrt", out, [instr.args[0]])
-            else:
-                new_block.add(instr)
+            if instr.op == "const":
+                try:
+                    consts[instr.out] = float(instr.args[0])
+                except (TypeError, ValueError):
+                    pass
+
+        for instr in block.instructions:
+            if instr.op == "pow":
+                exp_arg = instr.args[1]
+                try:
+                    exp_val = float(exp_arg)
+                except (TypeError, ValueError):
+                    exp_val = consts.get(exp_arg)
+                if exp_val == 2.0:
+                    # x^2 → x*x
+                    new_block.add(
+                        IRInstruction("mul", instr.out, [instr.args[0], instr.args[0]])
+                    )
+                    continue
+                if exp_val == 0.5:
+                    # x^0.5 → sqrt(x)
+                    new_block.add(
+                        IRInstruction("call:sqrt", instr.out, [instr.args[0]])
+                    )
+                    continue
+            new_block.add(instr)
 
         return new_block
 
@@ -335,8 +368,7 @@ class IROptimizer:
         block = IROptimizer.constant_folding(block)
         block = IROptimizer.dead_code_elimination(block)
         block = IROptimizer.common_subexpression_elimination(block)
-        block = IROptimizer.strength_reduction(block)
-        return block
+        return IROptimizer.strength_reduction(block)
 
 
 def hash_ir(block: IRBlock) -> str:

@@ -44,6 +44,23 @@ class Population:
     def add(self, genome: IGenome) -> None:
         self._genomes.append(genome)
         self._update_champion(genome)
+        self._enforce_size()
+
+    def _enforce_size(self) -> None:
+        """Keep the population at the configured size.
+
+        Without this, every accepted mutation grew the list forever and
+        selection scans (``select_parents``/``select_elites``) degraded
+        linearly over long runs.  The champion is never evicted.
+        """
+        while len(self._genomes) > self._size:
+            candidates = [g for g in self._genomes if g is not self._champion]
+            if not candidates:
+                break
+            worst = min(candidates, key=lambda g: g.fitness)
+            self._genomes.remove(worst)
+        if len(self._genomes) <= self._size:
+            self._recompute_champion()
 
     def remove(self, genome: IGenome) -> None:
         try:

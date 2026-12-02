@@ -38,7 +38,12 @@ class AudioSystem(IAudioProvider):
         Expected keys: bass, mid, treble/treb, beat (optional), smoothing (optional).
         """
         self._raw_levels = dict(levels)
-        self.state.set_levels(levels)
+        # Inject configured smoothing so AudioState doesn't fall back to
+        # its hardcoded defaults and ignore the constructor arguments.
+        merged = dict(levels)
+        merged.setdefault("smoothing", self.smoothing)
+        merged.setdefault("beat_smoothing", self.beat_smoothing)
+        self.state.set_levels(merged)
 
     def get_state(self) -> AudioState:
         return self.state

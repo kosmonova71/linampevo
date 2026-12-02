@@ -20,28 +20,14 @@ class GLSLGenerator:
     Deterministic output: same IR always produces same GLSL.
     """
 
-    # Operation to GLSL mapping
+    # Arithmetic operation to GLSL mapping.  Comparisons, logic, shifts and
+    # function-style ops are handled explicitly in _emit_instruction because
+    # GLSL has no bool->float implicit conversion and no infix mod/pow.
     OP_MAP: ClassVar[dict[str, str]] = {
         "add": "+",
         "sub": "-",
         "mul": "*",
         "div": "/",
-        "div_floor": "/",
-        "mod": "mod",
-        "pow": "pow",
-        "neg": "-",
-        "not": "!",
-        "eq": "==",
-        "neq": "!=",
-        "lt": "<",
-        "lte": "<=",
-        "gt": ">",
-        "gte": ">=",
-        "and": "&&",
-        "or": "||",
-        "shl": "<<",
-        "shr": ">>",
-        "xor": "^",
     }
 
     # Function name mapping
@@ -102,6 +88,11 @@ class GLSLGenerator:
         Returns:
             Complete GLSL shader source code
         """
+        # Generators are reused across compilations; reset per-shader state
+        # so uniforms/inputs don't leak from the previous IR block.
+        self.uniforms = set()
+        self.inputs = set()
+
         lines = [f"#version {version}\n"]
 
         # Add common uniforms
@@ -111,8 +102,26 @@ class GLSLGenerator:
         lines.append("in vec2 v_texcoord;")
         lines.append("out vec4 frag_color;\n")
 
+        # Free variables (SSA names used but never defined in the block)
+        # are program inputs — declare them as uniforms so the shader
+        # actually compiles.  Literals and builtins are excluded.
+        defined = {instr.out for instr in block.instructions}
+        reserved = {"u_time", "u_resolution", "u_texture", "v_texcoord"}
+        free_inputs: set[str] = set()
+        for instr in block.instructions:
+            for arg in instr.args:
+                if not isinstance(arg, str) or arg in defined or arg in reserved:
+                    continue
+                try:
+                    float(arg)
+                    continue
+                except (TypeError, ValueError):
+                    pass
+                if arg.isidentifier():
+                    free_inputs.add(arg)
+
         # Add custom uniforms
-        for uniform in sorted(self.uniforms):
+        for uniform in sorted(self.uniforms | free_inputs):
             lines.append(f"uniform float {uniform};")
 
         if self.uniforms:
@@ -169,13 +178,20 @@ class GLSLGenerator:
         """Generate main function body from IR block."""
         lines = []
 
+        result_var = None
         for instr in block.instructions:
             line = self._emit_instruction(instr)
             if line:
                 lines.append(f"    {line}")
+            if instr.op == "assign" and instr.out.startswith("_result"):
+                result_var = instr.out
 
-        # Generate final color output
-        lines.append("    frag_color = vec4(1.0);")
+        # Generate final color output from the lowered result variable;
+        # fall back to white when the block has no result assignment.
+        if result_var is not None:
+            lines.append(f"    frag_color = vec4({result_var});")
+        else:
+            lines.append("    frag_color = vec4(1.0);")
 
         return lines
 
@@ -191,24 +207,61 @@ class GLSLGenerator:
 
         # Assignment
         if op == "assign":
-            # Track output variables
-            if out.startswith(("zoom", "rot", "cx", "cy")):
-                self.uniforms.add(out)
             return f"float {out} = {args[0]};"
-
-        # Binary operations
-        if op in self.OP_MAP:
-            glsl_op = self.OP_MAP[op]
-            if op == "div":
-                # Allow inf/nan like MilkDrop/GLSL
-                return f"float {out} = {args[0]} / {args[1]};"
-            return f"float {out} = {args[0]} {glsl_op} {args[1]};"
 
         # Unary operations
         if op == "neg":
             return f"float {out} = -{args[0]};"
         if op == "not":
             return f"float {out} = {args[0]} > 0.0 ? 0.0 : 1.0;"
+
+        # Bitwise/shift operations need int casts — GLSL has no float <<
+        if op in {"bitor", "bitand", "bitxor", "shl", "shr", "xor"}:
+            sym = {
+                "bitor": "|",
+                "bitand": "&",
+                "bitxor": "^",
+                "shl": "<<",
+                "shr": ">>",
+                "xor": "^",
+            }[op]
+            return f"float {out} = float(int({args[0]}) {sym} int({args[1]}));"
+
+        # Comparisons produce bool in GLSL; wrap in float() for the
+        # float-typed SSA value.
+        if op in {"eq", "neq", "lt", "lte", "gt", "gte"}:
+            sym = {
+                "eq": "==",
+                "neq": "!=",
+                "lt": "<",
+                "lte": "<=",
+                "gt": ">",
+                "gte": ">=",
+            }[op]
+            return f"float {out} = float({args[0]} {sym} {args[1]});"
+
+        # Logic ops: operands are floats; compare > 0 like the CPU executor.
+        if op in {"and", "or"}:
+            glsl_op = "&&" if op == "and" else "||"
+            return (
+                f"float {out} = float(({args[0]} > 0.0) {glsl_op} "
+                f"({args[1]} > 0.0));"
+            )
+
+        # Function-style binary ops
+        if op == "pow":
+            return f"float {out} = pow({args[0]}, {args[1]});"
+        if op == "mod":
+            return f"float {out} = mod({args[0]}, {args[1]});"
+        if op == "div_floor":
+            return f"float {out} = floor({args[0]} / {args[1]});"
+        if op == "div":
+            # Allow inf/nan like MilkDrop/GLSL
+            return f"float {out} = {args[0]} / {args[1]};"
+
+        # Arithmetic binary operations
+        if op in self.OP_MAP:
+            return f"float {out} = {args[0]} {self.OP_MAP[op]} {args[1]};"
 
         # Function calls
         if op.startswith("call:"):

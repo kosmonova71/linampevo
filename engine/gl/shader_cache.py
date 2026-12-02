@@ -61,14 +61,16 @@ class ShaderCache:
         """
         key = hash_ir(block)
 
+        # Refresh LRU position on overwrite as well as insert.
+        if key in self.access_order:
+            self.access_order.remove(key)
+
         # Evict least recently used if cache is full and key not already in cache
         if len(self.cache) >= self.max_size and key not in self.cache:
             self._evict_lru()
 
         self.cache[key] = glsl
-        # Add to access_order if not already present
-        if key not in self.access_order:
-            self.access_order.append(key)
+        self.access_order.append(key)
 
     def _evict_lru(self, count: int = 1) -> None:
         """Evict least recently used item(s) from cache.
@@ -141,4 +143,8 @@ def get_shader_cache(max_size: int = 1000) -> ShaderCache:
     global _global_shader_cache
     if _global_shader_cache is None:
         _global_shader_cache = ShaderCache(max_size)
+    elif max_size != _global_shader_cache.max_size:
+        _global_shader_cache.max_size = max_size
+        while len(_global_shader_cache.cache) > max_size:
+            _global_shader_cache._evict_lru()
     return _global_shader_cache

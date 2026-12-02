@@ -26,7 +26,7 @@ class WorldSimulation:
         self.width = int(width)
         self.height = int(height)
         self.age: float = 0.0
-        self.entity_count: int = 0
+        self.entity_count: float = 0.0
         self.energy_mean: float = 0.0
         self.energy_max: float = 0.0
         self._energy_buffer: list = []

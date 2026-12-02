@@ -53,7 +53,8 @@ class V9Tokenizer:
 
     # Token patterns (ordered by priority)
     PATTERNS: ClassVar[list[tuple[TokenType, str]]] = [
-        (TokenType.NUMBER, r"\d+\.?\d*"),  # Numbers: 123, 1.5
+        # Numbers: 123, 1.5, .5, 1e3, 2.5E-2
+        (TokenType.NUMBER, r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"),
         (TokenType.IDENT, r"[a-zA-Z_][a-zA-Z0-9_]*"),  # Identifiers
         (TokenType.LPAREN, r"\("),
         (TokenType.RPAREN, r"\)"),
@@ -85,13 +86,21 @@ class V9Tokenizer:
         for match in self.regex.finditer(expr):
             token_type = TokenType[match.lastgroup]
             value = match.group()
-            pos = match.start()
+
+            # finditer skips characters no pattern matches; reject them
+            # loudly instead of silently producing a different expression.
+            gap = expr[pos : match.start()]
+            if gap.strip():
+                raise SyntaxError(
+                    f"Unexpected character {gap.strip()!r} at position {pos}"
+                )
+            pos = match.end()
 
             # Skip spaces
             if token_type == TokenType.SPACE:
                 continue
 
-            tokens.append(Token(token_type, value, pos))
+            tokens.append(Token(token_type, value, match.start()))
 
         # Add EOF token
         if tokens:
@@ -143,13 +152,22 @@ class V9Tokenizer:
             "below",
             "equal",
             "rand",
+            "clamp",
+            "mix",
+            "step",
+            "smoothstep",
         }
 
         for i, token in enumerate(tokens):
+            result.append(token)
+
             # Get next token for lookahead
             next_token = tokens[i + 1] if i + 1 < len(tokens) else None
 
-            # Check if we should insert implicit multiplication
+            # Check if we should insert implicit multiplication.  The "*"
+            # belongs *between* the current and next token, so it is
+            # appended after the current token (appending before it
+            # produced "* 2 x" — a syntax error for every implicit mult).
             if next_token and token.type != TokenType.EOF:
                 should_insert = self._should_insert_implicit_mult(
                     token, next_token, python_keywords, milkdrop_functions
@@ -157,8 +175,6 @@ class V9Tokenizer:
 
                 if should_insert:
                     result.append(Token(TokenType.OP, "*", token.pos + len(token.value)))
-
-            result.append(token)
 
         return result
 
@@ -204,5 +220,10 @@ class V9Tokenizer:
         return (current.type, next_token.type) in valid_pairs
 
     def tokens_to_string(self, tokens: list[Token]) -> str:
-        """Reconstruct string from tokens (for debugging)."""
-        return "".join(t.value for t in tokens if t.type != TokenType.EOF)
+        """Reconstruct string from tokens (for debugging).
+
+        Tokens are joined with spaces: concatenating without separators
+        merges adjacent identifiers/keywords (``x and y`` → ``xandy``),
+        which silently changes the parsed expression.
+        """
+        return " ".join(t.value for t in tokens if t.type != TokenType.EOF)

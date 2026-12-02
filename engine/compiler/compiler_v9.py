@@ -8,6 +8,7 @@ expr → tokenize → parse → transform → lower to SSA → optimize → cach
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from engine.gl.glsl_generator import GLSLGenerator, ir_to_glsl
@@ -16,6 +17,8 @@ from engine.ir.lowering import lower_to_ssa
 from engine.ir.ssa import IRBlock, IROptimizer
 from engine.parser.parser import ASTTransformer, V9Parser
 from engine.parser.tokenizer import V9Tokenizer
+
+log = logging.getLogger(__name__)
 
 
 class V9Compiler:
@@ -80,13 +83,17 @@ class V9Compiler:
             # Step 5: Optimize
             ir = self.optimizer.optimize(ir)
 
-            # Cache result
+            # Cache result (bounded — evolved shader streams can produce
+            # unbounded unique expressions)
+            if len(self.ir_cache) >= 4096:
+                self.ir_cache.clear()
             self.ir_cache[expr] = ir
 
             return ir
 
         except Exception:
             # Compilation failed
+            log.debug("V9 compile failed for %r", expr, exc_info=True)
             return None
 
     def compile_to_glsl(self, expr: str, version: str = "330 core") -> str | None:

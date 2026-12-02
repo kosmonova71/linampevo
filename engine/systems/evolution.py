@@ -82,7 +82,6 @@ class EvolutionSystem:
         self._silent_accum: float = 0.0
 
         self._listeners: list[Any] = []
-        self._failed_signatures: set = set()
         self._last_event: EvolutionEvent | None = None
 
     # ------------------------------------------------------------------
@@ -214,7 +213,7 @@ class EvolutionSystem:
 
         # Guardian acceptance
         delta = after - before
-        accepted = self._guardian_approve(after, delta, before)
+        accepted = self._guardian_approve(after, delta)
 
         if accepted:
             self.population.record_fitness(child, after)
@@ -238,15 +237,14 @@ class EvolutionSystem:
                     "topology_changed": True,
                 },
             )
-        else:
-            self.record_feedback(child, accepted=False)
-            return EvolutionEvent(
-                event_type="rejected",
-                genome=child,
-                score=before,
-                delta=delta,
-                metadata={"reason": "guardian_rejected"},
-            )
+        self.record_feedback(child, accepted=False)
+        return EvolutionEvent(
+            event_type="rejected",
+            genome=child,
+            score=before,
+            delta=delta,
+            metadata={"reason": "guardian_rejected"},
+        )
 
     def _score_genome(
         self,
@@ -311,7 +309,7 @@ class EvolutionSystem:
         child.mutate(strength=float(max(0.01, min(1.0, strength))))
         return child
 
-    def _guardian_approve(self, score: float, delta: float, parent_score: float) -> bool:
+    def _guardian_approve(self, score: float, delta: float) -> bool:
         """Simple guardian gate: accept improvements above a threshold."""
         if score <= 0.0:
             return False

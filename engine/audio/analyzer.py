@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
@@ -84,6 +85,7 @@ class AudioAnalyzer:
         # Beat detection
         self.beat_threshold = 0.5
         self.beat_history: list[bool] = []
+        self._beat_times: list[float] = []
         self.beat_cooldown = 0.1  # seconds
         self.last_beat_time = 0.0
 
@@ -100,12 +102,27 @@ class AudioAnalyzer:
         if len(samples.shape) > 1:
             samples = samples.mean(axis=1)
 
+        samples = np.asarray(samples, dtype=float)
+        if samples.size == 0:
+            samples = np.zeros(1)
+        # Honour fft_size: analyze a fixed window so band masks and
+        # frequency resolution are stable across varying buffer sizes.
+        if samples.size > self.fft_size:
+            samples = samples[-self.fft_size :]
+        elif samples.size < self.fft_size:
+            samples = np.pad(samples, (0, self.fft_size - samples.size))
+        # Hann window (normalized by its mean) reduces spectral leakage
+        # without changing the overall magnitude scale.
+        window = np.hanning(samples.size)
+        window = window / window.mean() if window.mean() else window
+        samples = samples * window
+
         # Compute FFT
         fft = np.fft.rfft(samples)
         magnitude = np.abs(fft)
 
         # Frequency bands
-        freqs = np.fft.rfftfreq(len(samples), 1 / self.sample_rate)
+        freqs = np.fft.rfftfreq(samples.size, 1 / self.sample_rate)
 
         # Split into bands
         bass_mask = freqs < 250
@@ -195,6 +212,9 @@ class AudioAnalyzer:
             self.beat_history.append(True)
             if len(self.beat_history) > 100:
                 self.beat_history.pop(0)
+            self._beat_times.append(current_time)
+            if len(self._beat_times) > 200:
+                del self._beat_times[:-200]
             return True
 
         return False
@@ -247,21 +267,26 @@ class AudioAnalyzer:
         return np.sqrt(((freqs - centroid) ** 2 * magnitude).sum() / total)
 
     def get_bpm(self) -> float | None:
-        """Estimate BPM from beat history.
+        """Estimate BPM from inter-beat intervals.
 
         Returns:
-            Estimated BPM, or None if insufficient data
+            Estimated BPM, or None if insufficient beat data
         """
-        if len(self.beat_history) < 10:
+        times = self._beat_times
+        if len(times) < 4:
             return None
 
-        # Count beats in recent history
-        recent_beats = self.beat_history[-60:]  # Last 60 beats
-        beat_count = sum(recent_beats)
-
-        if beat_count < 2:
+        intervals = [
+            later - earlier for earlier, later in pairwise(times) if later > earlier
+        ]
+        if not intervals:
             return None
 
-        # Estimate BPM (assuming 60 FPS)
-        bpm = (beat_count / len(recent_beats)) * 60
+        avg_interval = sum(intervals) / len(intervals)
+        if avg_interval <= 0:
+            return None
+        bpm = 60.0 / avg_interval
+        # Reject implausible estimates (noise-triggered beats)
+        if not 20.0 <= bpm <= 300.0:
+            return None
         return bpm

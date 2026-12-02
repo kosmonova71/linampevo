@@ -17,6 +17,7 @@ what they want via RenderPassConfig objects.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -249,7 +250,6 @@ class SystemRenderPipeline:
         GL.glBindVertexArray(self._vao)
 
         # Determine which FBO to render into
-        read_fbo = self._fbo_a if self._current_read == "a" else self._fbo_b
         write_fbo = self._fbo_b if self._current_read == "a" else self._fbo_a
 
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, write_fbo)
@@ -277,9 +277,10 @@ class SystemRenderPipeline:
 
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 6)
 
-        # Archive to history if enabled
+        # Archive to history if enabled — the just-rendered frame lives in
+        # the write FBO, not the read side.
         if self._history:
-            self._copy_to_history(read_fbo)
+            self._copy_to_history(write_fbo)
 
         # Swap ping-pong
         self._current_read = "b" if self._current_read == "a" else "a"
@@ -319,6 +320,7 @@ class SystemRenderPipeline:
             t0 = time.perf_counter()
             program = self._compile_program(main_source)
             self._programs[key] = program
+            self._evict_old_programs(keep=key)
             self._topology_key = key
             compile_time = time.perf_counter() - t0
             logger.debug("combined program compiled in %.3fs", compile_time)
@@ -327,43 +329,139 @@ class SystemRenderPipeline:
             logger.warning("combined shader compile failed: %s", exc)
             return None
 
+    # Bound the program cache: every distinct topology compiles a new GL
+    # program and old ones were previously only freed in cleanup(), which
+    # leaked GPU memory across topology changes.
+    _MAX_PROGRAMS = 8
+
+    def _evict_old_programs(self, keep: tuple) -> None:
+        """Delete cached programs beyond ``_MAX_PROGRAMS`` (oldest first)."""
+        while len(self._programs) > self._MAX_PROGRAMS:
+            for old_key in list(self._programs):
+                if old_key == keep:
+                    continue
+                old_prog = self._programs.pop(old_key)
+                try:
+                    from OpenGL import GL
+
+                    GL.glDeleteProgram(int(old_prog))
+                except Exception:
+                    pass
+                break
+            else:
+                return
+
+    _SKIP_LINE_PREFIXES = (
+        "#",
+        "//",
+        "/*",
+        "*",
+        "in ",
+        "out ",
+        "uniform ",
+        "layout",
+        "precision",
+    )
+    _NON_FUNCTION_NAMES = frozenset({"main", "if", "for", "while", "switch", "return"})
+
+    def _extract_function_defs(self, source: str) -> list[str]:
+        """Pull top-level function definitions out of a fragment shader.
+
+        Returns each function (signature through its closing brace) so it can
+        be injected into another shader. Globals, #version, uniforms and
+        main() are skipped — duplicating them would break the combined
+        program.
+        """
+        lines = source.splitlines()
+        defs: list[str] = []
+        i, n = 0, len(lines)
+        while i < n:
+            stripped = lines[i].strip()
+            if not stripped or stripped.startswith(self._SKIP_LINE_PREFIXES):
+                i += 1
+                continue
+
+            # Gather the signature: lines up to the opening '{' (bounded so a
+            # stray statement can't swallow the rest of the file).
+            header: list[str] = []
+            j = i
+            while j < n and len(header) < 8:
+                header.append(lines[j])
+                if "{" in lines[j] or ";" in lines[j]:
+                    break
+                j += 1
+            if j >= n or "{" not in lines[j]:
+                i += 1
+                continue
+
+            sig = " ".join(h.strip() for h in header)
+            m = re.match(r"^(?:[\w:<>,\s\*&]+?\s+)?(\w+)\s*\(", sig)
+            name = m.group(1) if m else ""
+            if not name or name in self._NON_FUNCTION_NAMES:
+                i += 1
+                continue
+
+            # Capture the balanced-brace body.
+            body: list[str] = []
+            depth = 0
+            opened = False
+            k = i
+            while k < n:
+                body.append(lines[k])
+                depth += lines[k].count("{") - lines[k].count("}")
+                if "{" in lines[k]:
+                    opened = True
+                if opened and depth <= 0:
+                    break
+                k += 1
+            defs.append("\n".join(body))
+            i = k + 1
+        return defs
+
     def _combine_sources(self, artifacts: list[tuple]) -> str:
         """Combine multiple pass sources into one valid GLSL program.
 
-        Non-first passes become function definitions; the first pass
-        provides the main() entry point.
+        Non-first passes contribute their top-level function definitions;
+        the first pass provides the main() entry point. Returns "" if the
+        entry point can't be located (caller treats that as a failed
+        compile rather than silently dropping pass code).
         """
         if not artifacts:
             return ""
 
         _first_pass, first_art = artifacts[0]
-        main_source = first_art.source
+        main_source = first_art.source or ""
+        if "void main" not in main_source:
+            return ""
 
-        # Collect function definitions from other passes
-        defs = []
-        for pass_config, art in artifacts[1:]:
-            if art.source:
-                # Extract function definitions (everything except main())
-                for line in art.source.splitlines():
-                    stripped = line.strip()
-                    if (
-                        stripped
-                        and not stripped.startswith("void main()")
-                        and not stripped.startswith("{")
-                    ):
-                        defs.append(line)
+        defs: list[str] = []
+        extra_uniforms: list[str] = []
+        seen_uniforms = set(re.findall(r"\buniform\s+[^;{]*?\b(\w+)\s*;", main_source))
+        uniform_re = re.compile(r"^\s*uniform\s+[^;{]*?\b(\w+)\s*;\s*$")
+        for _pass_config, art in artifacts[1:]:
+            if not art.source:
+                continue
+            defs.extend(self._extract_function_defs(art.source))
+            for line in art.source.splitlines():
+                m = uniform_re.match(line)
+                if m and m.group(1) not in seen_uniforms:
+                    seen_uniforms.add(m.group(1))
+                    extra_uniforms.append(line.strip())
 
-        if not defs:
+        if not defs and not extra_uniforms:
             return main_source
 
-        # Inject definitions before main()
+        prefix = "\n".join(extra_uniforms)
         def_block = "\n".join(defs)
-        main_source = main_source.replace(
-            "void main() {",
-            f"{def_block}\nvoid main() {{",
-            1,
+        injection = "\n".join(part for part in (prefix, def_block) if part)
+        # Inject before the main() entry point regardless of brace style
+        # (``void main() {`` vs ``void main()\n{``).
+        return re.sub(
+            r"\bvoid\s+main\s*\(",
+            injection + "\nvoid main(",
+            main_source,
+            count=1,
         )
-        return main_source
 
     def _compile_program(self, fragment_source: str) -> int:
         """Compile and link a fragment shader program."""

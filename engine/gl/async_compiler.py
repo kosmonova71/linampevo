@@ -61,6 +61,7 @@ class AsyncShaderCompiler:
         self.worker_thread: threading.Thread | None = None
         self.running = False
         self.request_counter = 0
+        self._counter_lock = threading.Lock()
 
         # Start worker thread
         self.start()
@@ -99,9 +100,14 @@ class AsyncShaderCompiler:
                 # Put result in ready queue
                 self.ready_queue.put(result)
 
-                # Call callback if provided
+                # Call callback if provided.  NOTE: this runs on the
+                # worker thread — callbacks must not touch GTK widgets
+                # or the GL context; marshal to the main thread instead.
                 if request.callback and result.success:
-                    request.callback(result.glsl)
+                    try:
+                        request.callback(result.glsl)
+                    except Exception:
+                        pass
 
             except Exception:
                 continue
@@ -118,11 +124,23 @@ class AsyncShaderCompiler:
 
         Returns:
             Request ID for tracking
-        """
-        self.request_counter += 1
-        request_id = self.request_counter
 
-        request = CompileRequest(ir=ir, version=version, callback=callback, request_id=request_id)
+        Raises:
+            RuntimeError: if the compiler has been stopped — the request
+                would otherwise sit in the queue forever and
+                ``wait_for_result`` would just time out.
+        """
+        if not self.running:
+            raise RuntimeError("AsyncShaderCompiler is stopped")
+        with self._counter_lock:
+            self.request_counter += 1
+            request_id = self.request_counter
+
+        # Snapshot the IR: the caller may keep mutating the block after
+        # submission while the worker thread reads it.
+        request = CompileRequest(
+            ir=ir.copy(), version=version, callback=callback, request_id=request_id
+        )
 
         self.compile_queue.put(request)
         return request_id
@@ -149,13 +167,23 @@ class AsyncShaderCompiler:
             CompileResult if available, None if timeout
         """
         start_time = time.time()
+        stashed: list[CompileResult] = []
 
         while time.time() - start_time < timeout:
             result = self.poll_result()
-            if result and result.request_id == request_id:
+            if result is None:
+                time.sleep(0.01)
+                continue
+            if result.request_id == request_id:
+                # Re-queue results meant for other waiters; poll_result()
+                # consumes them, so they must not be dropped.
+                for other in stashed:
+                    self.ready_queue.put(other)
                 return result
-            time.sleep(0.01)
+            stashed.append(result)
 
+        for other in stashed:
+            self.ready_queue.put(other)
         return None
 
     def get_queue_size(self) -> dict[str, int]:
